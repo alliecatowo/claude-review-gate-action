@@ -66,6 +66,9 @@ def unique(pairs):
     return obj
 
 
+COMMENT_PAGES = 10  # At most 1000 earlier review comments are read.
+
+
 class FederationDenied(Exception):
     """A status-only WIF denial from the configured token endpoint."""
 
@@ -221,8 +224,16 @@ def history(e):
             last = mark.group(3)
     keys, spots = {}, {}
     try:
-        comments = get(f"/pulls/{pr}/comments?per_page=100&sort=created&direction=desc")
-        require(isinstance(comments, list))
+        comments, page = [], 1
+        while True:  # Full pages mean more may follow. An unfinished history is treated as unreadable.
+            suffix = f"&page={page}" if page > 1 else ""
+            batch = get(f"/pulls/{pr}/comments?per_page=100&sort=created&direction=desc{suffix}")
+            require(isinstance(batch, list) and len(batch) <= 100)
+            comments += batch
+            if len(batch) < 100:
+                break
+            require(page < COMMENT_PAGES)
+            page += 1
         for item in filter(ours, comments):  # Newest first. GitHub clears line on outdated threads.
             mark = FINDING_MARKER.fullmatch((item["body"] or "").rsplit("\n", 1)[-1])
             if mark and type(item["id"]) is int and type(item.get("line")) is int:
