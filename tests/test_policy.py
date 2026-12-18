@@ -191,6 +191,236 @@ class TestPreflightPolicy(unittest.TestCase):
         self.assertFalse(res.config_valid)
         self.assertEqual(res.reason_code, "MOCK_PROVIDER_FORBIDDEN_IN_ENFORCE")
 
+    def test_public_config_inputs_fail_closed_outside_documented_bounds(self) -> None:
+        ctx = context_from_github_event("pull_request", "acme/widget", self.same_repo_payload)
+        accepted = (
+            {"max_diff_bytes": 1024},
+            {"max_diff_bytes": 500_000},
+            {"max_files": 1},
+            {"max_files": 200},
+            {"opt_in_mode": "always-same-repo", "opt_in_label": ""},
+            {"mode": "enforce", "provider": "none"},
+        )
+        for overrides in accepted:
+            with self.subTest(accepted=overrides):
+                self.assertEqual(validate_config(replace(self.default_config, **overrides))[:2], (True, "VALID"))
+
+        rejected = (
+            {"max_diff_bytes": 1023},
+            {"max_diff_bytes": 500_001},
+            {"max_diff_bytes": 0},
+            {"max_files": 0},
+            {"max_files": 201},
+            {"max_files": -1},
+            {"mode": "Enforce"},
+            {"mode": ""},
+            {"opt_in_mode": "always"},
+            {"opt_in_label": "   "},
+            {"provider": "openai"},
+            {"allowed_associations": ()},
+            {"allowed_associations": ("OWNER", "NONE")},
+            {"model": None},
+        )
+        for overrides in rejected:
+            with self.subTest(rejected=overrides):
+                cfg = replace(self.default_config, **overrides)
+                self.assertEqual(validate_config(cfg)[:2], (False, "INVALID_CONFIG"))
+                res = evaluate_preflight(ctx, cfg)
+                self.assertFalse(res.eligible)
+                self.assertFalse(res.config_valid)
+                self.assertEqual(res.reason_code, "INVALID_CONFIG")
+
+    def test_allowed_associations_input_is_normalized(self) -> None:
+        self.assertEqual(
+            parse_allowed_associations(" owner , Member,OWNER,,collaborator "),
+            ("OWNER", "MEMBER", "COLLABORATOR"),
+        )
+        self.assertEqual(parse_allowed_associations(""), ())
+        self.assertEqual(parse_allowed_associations(None), ())  # type: ignore[arg-type]
+        self.assertFalse(validate_config(GateConfig(allowed_associations=parse_allowed_associations(" , ")))[0])
+
+    def test_allow_draft_opt_in_never_bypasses_fork_trust_boundary(self) -> None:
+        ctx = context_from_github_event("pull_request", "acme/widget", self.same_repo_payload)
+        drafted = replace(ctx, draft=True)
+        allow = replace(self.default_config, allow_draft=True)
+        self.assertEqual(evaluate_preflight(drafted, self.default_config).reason_code, "DRAFT_PR")
+        res = evaluate_preflight(drafted, allow)
+        self.assertTrue(res.eligible)
+        self.assertEqual(res.reason_code, "ELIGIBLE")
+
+        fork_ctx = context_from_github_event("pull_request", "acme/widget", self.fork_payload)
+        fork_res = evaluate_preflight(replace(fork_ctx, draft=True), allow)
+        self.assertFalse(fork_res.eligible)
+        self.assertEqual(fork_res.reason_code, evaluate_preflight(fork_ctx, self.default_config).reason_code)
+        self.assertNotEqual(fork_res.reason_code, "DRAFT_PR")
+
+    def test_all_allowed_pr_actions_eligible_and_disallowed_actions_rejected(self) -> None:
+        for action in ("opened", "synchronize", "reopened", "labeled", "ready_for_review"):
+            with self.subTest(allowed_action=action):
+                payload = json.loads(json.dumps(self.same_repo_payload))
+                payload["action"] = action
+                ctx = context_from_github_event("pull_request", "acme/widget", payload)
+                res = evaluate_preflight(ctx, self.default_config)
+                self.assertTrue(res.eligible)
+                self.assertEqual(res.reason_code, "ELIGIBLE")
+
+        for action in ("edited", "unlabeled", "closed", "converted_to_draft", "assigned", ""):
+            with self.subTest(disallowed_action=action):
+                payload = json.loads(json.dumps(self.same_repo_payload))
+                payload["action"] = action
+                ctx = context_from_github_event("pull_request", "acme/widget", payload)
+                res = evaluate_preflight(ctx, self.default_config)
+                self.assertFalse(res.eligible)
+                self.assertEqual(res.reason_code, "UNTRUSTED_ACTION")
+
+    def test_fork_cross_repo_and_malformed_pr_metadata_fail_closed(self) -> None:
+        # Deleted fork (head.repo is None) fails closed as UNTRUSTED_FORK_PR.
+        deleted_fork = json.loads(json.dumps(self.same_repo_payload))
+        deleted_fork["pull_request"]["head"]["repo"] = None
+        res_deleted = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", deleted_fork),
+            self.default_config,
+        )
+        self.assertFalse(res_deleted.eligible)
+        self.assertEqual(res_deleted.reason_code, "UNTRUSTED_FORK_PR")
+
+        # Non-boolean or missing head.repo.fork defaults to fork=True -> UNTRUSTED_FORK_PR.
+        for bad_fork in (None, "false", 0):
+            with self.subTest(bad_fork=bad_fork):
+                payload = json.loads(json.dumps(self.same_repo_payload))
+                if bad_fork is None:
+                    del payload["pull_request"]["head"]["repo"]["fork"]
+                else:
+                    payload["pull_request"]["head"]["repo"]["fork"] = bad_fork
+                res = evaluate_preflight(
+                    context_from_github_event("pull_request", "acme/widget", payload),
+                    self.default_config,
+                )
+                self.assertFalse(res.eligible)
+                self.assertEqual(res.reason_code, "UNTRUSTED_FORK_PR")
+
+        # Fork PR cannot bypass via spoofed head_repo_cross_repository=False, always-same-repo, or allow_draft.
+        spoofed_fork = json.loads(json.dumps(self.fork_payload))
+        spoofed_fork["pull_request"]["head_repo_cross_repository"] = False
+        res_spoof = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", spoofed_fork),
+            self.default_config,
+        )
+        self.assertFalse(res_spoof.eligible)
+        self.assertEqual(res_spoof.reason_code, "UNTRUSTED_FORK_PR")
+
+        always_draft_cfg = GateConfig(opt_in_mode="always-same-repo", allow_draft=True)
+        res_fork_cfg = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", self.fork_payload),
+            always_draft_cfg,
+        )
+        self.assertFalse(res_fork_cfg.eligible)
+        self.assertEqual(res_fork_cfg.reason_code, "UNTRUSTED_FORK_PR")
+
+        # Cross-repo with fork=False and different head repo full_name -> UNTRUSTED_FORK_PR.
+        cross_repo = json.loads(json.dumps(self.same_repo_payload))
+        cross_repo["pull_request"]["head"]["repo"]["fork"] = False
+        cross_repo["pull_request"]["head"]["repo"]["full_name"] = "other/widget"
+        res_cross = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", cross_repo),
+            self.default_config,
+        )
+        self.assertFalse(res_cross.eligible)
+        self.assertEqual(res_cross.reason_code, "UNTRUSTED_FORK_PR")
+
+        # Repo ID/name anomalies fail closed with UNTRUSTED_REPO_MISMATCH.
+        bool_id = json.loads(json.dumps(self.same_repo_payload))
+        bool_id["pull_request"]["head"]["repo"]["id"] = True
+        missing_base_id = json.loads(json.dumps(self.same_repo_payload))
+        del missing_base_id["pull_request"]["base"]["repo"]["id"]
+        missing_head_id = json.loads(json.dumps(self.same_repo_payload))
+        del missing_head_id["pull_request"]["head"]["repo"]["id"]
+
+        base_ctx = context_from_github_event("pull_request", "acme/widget", self.same_repo_payload)
+        for label, bad_ctx in (
+            ("bool_head_repo_id", context_from_github_event("pull_request", "acme/widget", bool_id)),
+            ("missing_base_repo_id", context_from_github_event("pull_request", "acme/widget", missing_base_id)),
+            ("missing_head_repo_id", context_from_github_event("pull_request", "acme/widget", missing_head_id)),
+            ("base_repo_mismatch", replace(base_ctx, base_repo_full_name="other/widget")),
+            ("empty_repo", context_from_github_event("pull_request", "", self.same_repo_payload)),
+            ("malformed_repo", context_from_github_event("pull_request", "acme/widget/extra", self.same_repo_payload)),
+        ):
+            with self.subTest(repo_case=label):
+                res = evaluate_preflight(bad_ctx, self.default_config)
+                self.assertFalse(res.eligible)
+                self.assertEqual(res.reason_code, "UNTRUSTED_REPO_MISMATCH")
+
+        # Repository comparison is case-insensitive for valid same-repo PRs.
+        res_case = evaluate_preflight(
+            context_from_github_event("pull_request", "Acme/Widget", self.same_repo_payload),
+            self.default_config,
+        )
+        self.assertTrue(res_case.eligible)
+        self.assertEqual(res_case.reason_code, "ELIGIBLE")
+
+        # Missing draft flag fails closed as DRAFT_PR; invalid PR numbers fail closed as INVALID_CONFIG.
+        missing_draft = json.loads(json.dumps(self.same_repo_payload))
+        del missing_draft["pull_request"]["draft"]
+        res_draft = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", missing_draft),
+            self.default_config,
+        )
+        self.assertFalse(res_draft.eligible)
+        self.assertEqual(res_draft.reason_code, "DRAFT_PR")
+
+        for bad_num in (0, True):
+            with self.subTest(bad_pr_number=bad_num):
+                bad_pr_payload = json.loads(json.dumps(self.same_repo_payload))
+                bad_pr_payload["pull_request"]["number"] = bad_num
+                res_num = evaluate_preflight(
+                    context_from_github_event("pull_request", "acme/widget", bad_pr_payload),
+                    self.default_config,
+                )
+                self.assertFalse(res_num.eligible)
+                self.assertEqual(res_num.reason_code, "INVALID_CONFIG")
+
+    def test_allowed_associations_subset_and_opt_in_label_matching(self) -> None:
+        owner_only = GateConfig(allowed_associations=("OWNER",))
+        base_ctx = context_from_github_event("pull_request", "acme/widget", self.same_repo_payload)
+
+        owner_res = evaluate_preflight(replace(base_ctx, author_association="OWNER"), owner_only)
+        self.assertTrue(owner_res.eligible)
+        self.assertEqual(owner_res.reason_code, "ELIGIBLE")
+
+        for assoc in ("MEMBER", "COLLABORATOR"):
+            with self.subTest(rejected_association=assoc):
+                res = evaluate_preflight(replace(base_ctx, author_association=assoc), owner_only)
+                self.assertFalse(res.eligible)
+                self.assertEqual(res.reason_code, "UNTRUSTED_AUTHOR_ASSOCIATION")
+
+        custom_label_cfg = GateConfig(opt_in_mode="label", opt_in_label="security-review")
+        match_payload = json.loads(json.dumps(self.same_repo_payload))
+        match_payload["pull_request"]["labels"] = [{"name": "security-review"}]
+        self.assertTrue(
+            evaluate_preflight(
+                context_from_github_event("pull_request", "acme/widget", match_payload),
+                custom_label_cfg,
+            ).eligible
+        )
+
+        wrong_case_payload = json.loads(json.dumps(self.same_repo_payload))
+        wrong_case_payload["pull_request"]["labels"] = [{"name": "Security-Review"}]
+        wrong_case_res = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", wrong_case_payload),
+            custom_label_cfg,
+        )
+        self.assertFalse(wrong_case_res.eligible)
+        self.assertEqual(wrong_case_res.reason_code, "OPT_IN_MISSING")
+
+        malformed_labels_payload = json.loads(json.dumps(self.same_repo_payload))
+        malformed_labels_payload["pull_request"]["labels"] = "security-review"
+        malformed_res = evaluate_preflight(
+            context_from_github_event("pull_request", "acme/widget", malformed_labels_payload),
+            custom_label_cfg,
+        )
+        self.assertFalse(malformed_res.eligible)
+        self.assertEqual(malformed_res.reason_code, "OPT_IN_MISSING")
+
 
 class TestGateDecision(unittest.TestCase):
     HEAD = "a" * 40
@@ -691,6 +921,88 @@ class TestGateDecision(unittest.TestCase):
         self.assertFalse(contradictory_anthropic.gate_passed)
         self.assertEqual(contradictory_anthropic.reason_code, "MALFORMED_VERDICT")
         self.assertEqual(contradictory_anthropic.exit_code, 1)
+
+    def test_gate_fails_closed_on_upstream_failures_bad_shas_model_and_metadata_mismatches(self) -> None:
+        base_pass_kwargs = {
+            "mode": "enforce",
+            "configured_provider": "anthropic",
+            "configured_model": VALID_MODEL,
+            "preflight_result": "success",
+            "preflight_eligible": True,
+            "preflight_reason_code": "ELIGIBLE",
+            "expected_head_sha": self.HEAD,
+            "expected_base_sha": self.BASE,
+            "review_result": "success",
+            "review_verdict": "PASS",
+            "review_reason_code": "APPROVED",
+            "reviewed_head_sha": self.HEAD,
+            "reviewed_base_sha": self.BASE,
+            "exact_head_verified": True,
+            "blocking_count": 0,
+            "review_provider": "anthropic",
+            "review_model": VALID_MODEL,
+        }
+
+        for mode, expected_exit in (("enforce", 1), ("report-only", 0)):
+            with self.subTest(unsupported_provider_mode=mode):
+                dec = evaluate_gate(**{**base_pass_kwargs, "mode": mode, "configured_provider": "openai"})
+                self.assertEqual(dec.verdict, "FAIL")
+                self.assertFalse(dec.gate_passed)
+                self.assertEqual(dec.reason_code, "INVALID_CONFIG")
+                self.assertEqual(dec.exit_code, expected_exit)
+
+        failure_cases = [
+            ("preflight_failed_empty_reason", {"preflight_result": "failure", "preflight_reason_code": ""}, "UPSTREAM_JOB_FAILED"),
+            ("preflight_failed_model_required", {"preflight_result": "failure", "preflight_reason_code": "MODEL_REQUIRED"}, "MODEL_REQUIRED"),
+            ("preflight_ineligible_fork", {"preflight_eligible": False, "preflight_reason_code": "UNTRUSTED_FORK_PR"}, "UNTRUSTED_FORK_PR"),
+            ("preflight_ineligible_empty", {"preflight_eligible": False, "preflight_reason_code": ""}, "PREFLIGHT_REJECTED"),
+            ("invalid_expected_head_sha", {"expected_head_sha": "not-a-sha"}, "INVALID_HEAD_SHA"),
+            ("equal_expected_shas", {"expected_base_sha": self.HEAD}, "EMPTY_DIFF"),
+            ("review_failed", {"review_result": "failure"}, "UPSTREAM_JOB_FAILED"),
+            ("review_cancelled", {"review_result": "cancelled"}, "UPSTREAM_JOB_FAILED"),
+            ("exact_head_unverified", {"exact_head_verified": False}, "HEAD_SHA_MISMATCH_VERDICT"),
+            ("model_mismatch", {"review_model": "claude-haiku-4-5-20251001"}, "MODEL_MISMATCH"),
+            ("bad_preflight_reason_on_pass", {"preflight_reason_code": "OK"}, "MALFORMED_VERDICT"),
+            ("bad_review_reason_on_pass", {"review_reason_code": "OK"}, "MALFORMED_VERDICT"),
+            ("none_blocking_count", {"blocking_count": None}, "MALFORMED_VERDICT"),
+            ("bool_blocking_count", {"blocking_count": True}, "MALFORMED_VERDICT"),
+            ("fail_empty_reason_anthropic", {"review_verdict": "FAIL", "review_reason_code": ""}, "CHANGES_REQUESTED"),
+        ]
+        for label, overrides, expected_reason in failure_cases:
+            with self.subTest(case=label):
+                dec = evaluate_gate(**{**base_pass_kwargs, **overrides})
+                self.assertEqual(dec.verdict, "FAIL")
+                self.assertFalse(dec.gate_passed)
+                self.assertEqual(dec.reason_code, expected_reason)
+                self.assertEqual(dec.exit_code, 1)
+
+        for post_reason, expected_sha in (
+            ("HEAD_SHA_MISMATCH_POST", self.HEAD),
+            ("BASE_SHA_MISMATCH_POST", self.BASE),
+        ):
+            with self.subTest(post_reason=post_reason):
+                dec = evaluate_gate(
+                    **{
+                        **base_pass_kwargs,
+                        "review_verdict": "FAIL",
+                        "review_reason_code": post_reason,
+                        "reviewed_head_sha": "",
+                        "reviewed_base_sha": "",
+                        "exact_head_verified": False,
+                    }
+                )
+                self.assertEqual(dec.verdict, "FAIL")
+                self.assertFalse(dec.gate_passed)
+                self.assertEqual(dec.reason_code, post_reason)
+                self.assertIn(expected_sha, dec.reason_detail)
+                self.assertIn("stale target", dec.reason_detail)
+                self.assertEqual(dec.exit_code, 1)
+
+        ro_pass = evaluate_gate(**{**base_pass_kwargs, "mode": "report-only"})
+        self.assertEqual(ro_pass.verdict, "PASS")
+        self.assertTrue(ro_pass.gate_passed)
+        self.assertEqual(ro_pass.reason_code, "APPROVED")
+        self.assertEqual(ro_pass.exit_code, 0)
 
 
 if __name__ == "__main__":
