@@ -196,6 +196,29 @@ def _cmd_review() -> int:
     return 0
 
 
+def _write_review_setup_failure() -> None:
+    """Emit constant, non-approving outputs when review aborts; never include exception text."""
+    try:
+        write_github_output(
+            os.environ.get("GITHUB_OUTPUT"),
+            {
+                "verdict": "FAIL",
+                "reason_code": "REVIEW_SETUP_ERROR",
+                "reviewed_head_sha": "",
+                "reviewed_base_sha": "",
+                "exact_head_verified": "false",
+                # Empty means unknown; only an explicit "0" clears the gate's blocking count.
+                "blocking_count": "",
+                "findings_count": "",
+                "provider": "",
+                "model": "",
+                "comment_payload_b64": "",
+            },
+        )
+    except Exception:
+        print("[review] could not write failure outputs", file=sys.stderr)
+
+
 def _cmd_gate() -> int:
     mode = os.environ.get("CLAUDE_GATE_MODE", "report-only").strip()
     configured_provider = os.environ.get("CLAUDE_GATE_PROVIDER", "none").strip()
@@ -328,6 +351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_engine_digest()
         return 1
     except Exception as exc:  # pragma: no cover - fail closed safety net
+        if args.command == "review":
+            _write_review_setup_failure()
         if args.command == "review" and os.environ.get(
             "CLAUDE_GATE_ANTHROPIC_AUTH", CREDENTIAL_KIND_API_KEY
         ) != CREDENTIAL_KIND_API_KEY:

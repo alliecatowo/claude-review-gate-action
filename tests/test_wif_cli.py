@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -27,6 +28,68 @@ WIF = {
     "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_Test1",
     "ANTHROPIC_ORGANIZATION_ID": "11111111-1111-4111-8111-111111111111",
 }
+
+
+class ReviewAbortOutputTests(unittest.TestCase):
+    """Exercise the real GITHUB_OUTPUT writer on aborted reviews."""
+
+    def run_cli(self, argv, env):
+        logs = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            redirect_stdout(logs), redirect_stderr(logs),
+        ):
+            code = cli.main(argv)
+        return code, logs.getvalue()
+
+    def test_api_key_mode_abort_writes_single_failure_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            env = {
+                "GITHUB_OUTPUT": out, "ANTHROPIC_API_KEY": FAKE_API_KEY,
+                "CLAUDE_GATE_PROVIDER": "anthropic", "CLAUDE_GATE_MODEL": VALID_MODEL,
+                "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": os.path.join(tmp, "missing.json"), "GITHUB_TOKEN": "dummy",
+            }
+            code, logs = self.run_cli(["review"], env)
+            self.assertEqual(code, 1, logs)
+            with open(out, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        pairs = [line.split("=", 1) for line in lines]
+        self.assertTrue(all(len(p) == 2 for p in pairs), lines)
+        keys = [p[0] for p in pairs]
+        self.assertEqual(len(keys), len(set(keys)), lines)
+        values = dict(pairs)
+        self.assertEqual(values["verdict"], "FAIL")
+        self.assertEqual(values["reason_code"], "REVIEW_SETUP_ERROR")
+        self.assertEqual(values["exact_head_verified"], "false")
+        self.assertEqual(values["blocking_count"], "")
+        self.assertEqual(values["comment_payload_b64"], "")
+        self.assertNotIn(FAKE_API_KEY, "\n".join(lines) + logs)
+
+    def test_unwritable_output_still_fails_closed_without_leaking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = os.path.join(tmp, "file")
+            with open(blocker, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            env = {
+                "GITHUB_OUTPUT": os.path.join(blocker, "out"),
+                "CLAUDE_GATE_ANTHROPIC_AUTH": "unknown",
+                "ANTHROPIC_API_KEY": FAKE_API_KEY,
+            }
+            code, logs = self.run_cli(["review"], env)
+        self.assertEqual(code, 1)
+        self.assertNotIn(FAKE_API_KEY, logs)
+        self.assertNotIn("Unknown Anthropic authentication mode", logs)
+        self.assertIn("could not write failure outputs", logs)
+
+    def test_non_review_commands_do_not_write_review_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            with mock.patch.object(cli, "_cmd_gate", side_effect=RuntimeError("boom")):
+                code, _ = self.run_cli(["gate"], {"GITHUB_OUTPUT": out})
+            self.assertEqual(code, 1)
+            self.assertFalse(os.path.exists(out))
 
 
 class WifCliTests(unittest.TestCase):
@@ -59,7 +122,14 @@ class WifCliTests(unittest.TestCase):
         for secret in (FAKE_IDENTITY, FAKE_BEARER, FAKE_API_KEY):
             self.assertNotIn(secret, logs.getvalue() + str(output.call_args) + str(summary.call_args))
         if exit_code:
-            output.assert_not_called()
+            result = output.call_args.args[1]
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertEqual(result["reason_code"], "REVIEW_SETUP_ERROR")
+            self.assertEqual(result["exact_head_verified"], "false")
+            self.assertEqual(result["blocking_count"], "")
+            self.assertEqual(result["findings_count"], "")
+            self.assertEqual(result["comment_payload_b64"], "")
+            output.assert_called_once()
             exchange.assert_not_called()
             messages.assert_not_called()
             return
