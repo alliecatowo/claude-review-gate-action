@@ -263,6 +263,7 @@ def publish_deduped_comment(
         max_files=trust_config.max_files,
         allowed_associations=trust_config.allowed_associations,
         allow_draft=trust_config.allow_draft,
+        config_errors=trust_config.config_errors,
     )
 
     event_ctx = context_from_github_event(event_name, repository, event_payload)

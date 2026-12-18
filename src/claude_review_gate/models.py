@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 TRUSTED_ENGINE_REPOSITORY = "alliecatowo/claude-review-gate-action"
 DEFAULT_COMMENT_PUBLISHER_LOGIN = "github-actions[bot]"
@@ -63,6 +63,9 @@ class GateConfig:
     max_files: int = 40
     allowed_associations: tuple[str, ...] = ("OWNER", "MEMBER", "COLLABORATOR")
     allow_draft: bool = False
+    # Parse errors for the settings above, collected by the CLI so validate_config can
+    # fail closed with INVALID_CONFIG. Internal metadata, not a workflow input.
+    config_errors: tuple[str, ...] = field(default=(), metadata={"workflow_input": False})
 
 
 @dataclass(frozen=True)
