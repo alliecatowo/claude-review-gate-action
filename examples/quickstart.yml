@@ -1,0 +1,29 @@
+# Quickstart caller. See README.md#quickstart.
+# Starts as a dry run (provider: none). To turn Claude on, follow step 3 of the quickstart.
+name: Claude Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+
+concurrency:
+  # Only a new push cancels an older review. Adding an unrelated label does not.
+  group: claude-review-${{ github.event.pull_request.number }}-${{ github.event.action == 'synchronize' && 'push' || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  claude-review:
+    name: claude-review-advisory
+    # Pin the commit SHA from the latest release. Never use @main or a tag.
+    uses: alliecatowo/claude-review-gate-action/.github/workflows/claude-review-gate.yml@e3733e3edf8d76d85abc360be8f9884d026c34d2
+    permissions:
+      contents: read # resolve the pinned engine, read the compare diff
+      pull-requests: read # read PR metadata, recheck head and base
+    with:
+      mode: report-only
+      opt_in_mode: label
+      opt_in_label: claude-review
+      provider: none   # dry run: no network calls
+      model: ""

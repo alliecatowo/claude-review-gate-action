@@ -19,7 +19,8 @@ on:
       - ready_for_review
 
 concurrency:
-  group: claude-review-comment-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  # Only a new push cancels an older review; labels such as an unrelated triage label do not.
+  group: claude-review-comment-${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.action == 'synchronize' && 'push' || github.run_id }}
   cancel-in-progress: true
 
 permissions: {}

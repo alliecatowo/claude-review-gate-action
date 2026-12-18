@@ -1,0 +1,29 @@
+name: Bug report
+description: Something behaved differently from the documentation
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Security problems go to SECURITY.md, not here. Remove secrets and private code from logs before pasting.
+  - type: input
+    id: pin
+    attributes:
+      label: Pinned commit
+      description: The 40-character SHA in your `uses:` line
+    validations:
+      required: true
+  - type: textarea
+    id: caller
+    attributes:
+      label: Caller workflow
+      description: Your workflow file, with secrets removed
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: Include the `verdict` and `reason_code` from the run, and a link to the run if it is public
+    validations:
+      required: true
