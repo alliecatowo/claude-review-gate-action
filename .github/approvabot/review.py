@@ -47,6 +47,37 @@ def require(ok):
         raise ValueError("Review constraint failed")
 
 
+# Deliberate refusals. Each is a fixed code, never data from a response or an exception.
+SKIP_REASONS = {
+    "BASE_MOVED": "main moved after CI ran. The next CI run on this PR gets a fresh review.",
+    "REVIEW_HISTORY_FULL": "This PR already has 100 or more reviews.",
+    "PR_CLOSED": "The pull request is closed or merged.",
+    "PR_MOVED": "The pull request head or base changed during the review.",
+    "PR_DRAFT": "Draft pull requests are not reviewed.",
+    "TOO_MANY_FILES": "The change touches more files than the review limit.",
+    "DIFF_TOO_LARGE": "The diff is larger than the review limit.",
+    "DIFF_TRUNCATED": "GitHub omitted part of the diff, so it cannot be reviewed in full.",
+    "EMPTY_DIFF": "There is no diff to review.",
+    "UNSAFE_FILE_NAME": "A changed file name contains control characters.",
+    "SECRET_LIKE_CONTENT": "The diff contains text that looks like a credential.",
+    "REQUEST_TOO_LARGE": "The review request would exceed the size limit.",
+}
+
+
+class Skip(ValueError):
+    """Not eligible for review. Exits 0 with a notice, unlike a verification failure."""
+
+    def __init__(self, reason):
+        require(reason in SKIP_REASONS)
+        super().__init__(reason)
+        self.reason = reason
+
+
+def skip_unless(ok, reason):
+    if not ok:
+        raise Skip(reason)
+
+
 def verify_engine(root):
     """Check the published Python package manifest before importing any engine code."""
     digest = hashlib.sha256()
@@ -181,9 +212,11 @@ def snapshot(client, e, number, head, base):
     from related import opted_in
 
     data = client.get_pull_request(REPO, number)
-    require(data["number"] == number and data["state"] == "open" and data["merged"] is False)
-    require(data["base"]["ref"] == "main" and data["base"]["sha"] == base)
-    require(data["head"]["sha"] == head and data["draft"] is False)
+    require(data["number"] == number)
+    skip_unless(data["state"] == "open" and data["merged"] is False, "PR_CLOSED")
+    require(data["base"]["ref"] == "main")
+    skip_unless(data["base"]["sha"] == base and data["head"]["sha"] == head, "PR_MOVED")
+    skip_unless(data["draft"] is False, "PR_DRAFT")
     require(data["user"]["login"] == "alliecatowo" and data["author_association"] == "OWNER")
     for key in ("head", "base"):
         repo = data[key]["repo"]
@@ -191,7 +224,8 @@ def snapshot(client, e, number, head, base):
         require(repo["fork"] is False and repo["private"] is False)
     for field in ("changed_files", "additions", "deletions"):
         require(type(data[field]) is int and data[field] >= 0)
-    require(0 < data["changed_files"] <= MAX_FILES)
+    skip_unless(data["changed_files"] > 0, "EMPTY_DIFF")
+    skip_unless(data["changed_files"] <= MAX_FILES, "TOO_MANY_FILES")
     # Only the opt-in line is consumed. No PR title or body goes to the model.
     context = context_from_github_event("workflow_run", REPO, {"pull_request": dict(data, title="", body="")})
     return context, opted_in(data.get("body"), number)
@@ -208,10 +242,11 @@ def history(e):
 
     repo = get("")
     require(repo["default_branch"] == "main" and str(repo["id"]) == e["TRUSTED_ID"])
-    require(get("/branches/main")["commit"]["sha"] == e["BASE_SHA"])
+    skip_unless(get("/branches/main")["commit"]["sha"] == e["BASE_SHA"], "BASE_MOVED")
     pr, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
     reviews = get(f"/pulls/{pr}/reviews?per_page=100")
-    require(isinstance(reviews, list) and len(reviews) < 100)
+    require(isinstance(reviews, list))
+    skip_unless(len(reviews) < 100, "REVIEW_HISTORY_FULL")
     receipt = hashlib.sha256(f"{pr}:{base}:{head}".encode()).hexdigest()
     last = ""
     for item in filter(ours, reviews):  # Oldest first.
@@ -264,22 +299,27 @@ def review(e, stage=lambda label: None):
     from present import Scope, place, render
     from related import CONTRACT as RELATED_CONTRACT, TAG as RELATED_TAG, cited, prompt_section, resolve
 
-    stage("revision and review history")
+    stage("workflow-run binding")
     number, head, base = target(e)
+    stage("default branch and review history")
     earlier = history(e)
     if earlier is None:
         return None
     client = github(e, number, head, base)
+    stage("pull request state")
     ctx, opted_in = snapshot(client, e, number, head, base)
     stage("diff coverage and size")
-    diff, _, _ = client.get_compare_diff(
+    diff, reason, _ = client.get_compare_diff(
         REPO, base, head, max_files=MAX_FILES, max_diff_bytes=MAX_PATCH_BYTES,
         expected_changed_files=ctx.changed_files, expected_additions=ctx.additions,
         expected_deletions=ctx.deletions,
     )
+    if diff is None and reason in ("TOO_MANY_FILES", "DIFF_TOO_LARGE", "DIFF_TRUNCATED", "EMPTY_DIFF"):
+        raise Skip(reason)
     require(diff and diff.coverage_verified)
     # A file name with control characters could forge a prompt section.
-    require(not any(re.search(r"[\x00-\x1f\x7f]", f.filename + f.previous_filename) for f in diff.files))
+    skip_unless(not any(re.search(r"[\x00-\x1f\x7f]", f.filename + f.previous_filename) for f in diff.files),
+                "UNSAFE_FILE_NAME")
     # The replacement has no underscore, so nested tags cannot recombine into a real one.
     prompt = re.sub(f"{TAG}|{RELATED_TAG}", "neutralized-tag", build_user_prompt(ctx, diff), flags=re.IGNORECASE)
 
@@ -296,9 +336,9 @@ def review(e, stage=lambda label: None):
         return json.dumps(payload, separators=(",", ":")).encode()
 
     stage("prompt safety and request size")
-    require(public(prompt))
+    skip_unless(public(prompt), "SECRET_LIKE_CONTENT")
     body, context_files = request(prompt), 0
-    require(len(body) <= MAX_REQUEST_BYTES)
+    skip_unless(len(body) <= MAX_REQUEST_BYTES, "REQUEST_TOO_LARGE")
     refs = resolve(call, REPO, opted_in) if opted_in else {}
     related = prompt_section(refs)
     if related:
@@ -395,6 +435,10 @@ if __name__ == "__main__":
             for key in ("pr", "head", "base"):
                 print(f"{key}={checked[key]}", file=stream)
 
+    except Skip as skipped:
+        # Fixed text only. A skip is a decision, not a fault, so the run stays green.
+        print(f"::notice title=ApprovaBot skipped ({skipped.reason})::{SKIP_REASONS[skipped.reason]}")
+        sys.exit(0)
     except FederationDenied as failure:
         sys.exit(f"Anthropic federation refused the verified workflow-run identity (HTTP {failure.args[0]}).")
     except Exception:
