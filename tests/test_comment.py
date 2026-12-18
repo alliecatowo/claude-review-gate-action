@@ -436,6 +436,97 @@ class TestCommentPublisher(unittest.TestCase):
             curr = next(c for c in opener.existing_comments if c["id"] == untargeted_id)["body"]
             self.assertEqual(curr, orig, f"Comment #{untargeted_id} should never have been modified")
 
+    def test_http_auth_errors_add_fixed_permission_hint(self) -> None:
+        import io
+        import urllib.error
+
+        for code in (401, 403, 404):
+            def opener(req, timeout, code=code):
+                raise urllib.error.HTTPError(
+                    req.full_url, code, "secret-body ghs_dummy", {}, io.BytesIO(b"secret-body")
+                )
+
+            client = GitHubCommentClient("ghs_dummy", opener=opener)
+            with self.assertRaises(GitHubCommentError) as ctx:
+                client._request_json("POST", "/repos/acme/widget/issues/42/comments", payload={})
+            msg = str(ctx.exception)
+            self.assertIn(f"HTTP {code}", msg)
+            self.assertIn("pull-requests: write", msg)
+            self.assertNotIn("ghs_dummy", msg)
+            self.assertNotIn("secret-body", msg)
+
+    def test_http_500_has_no_permission_hint(self) -> None:
+        import io
+        import urllib.error
+
+        def opener(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 500, "x", {}, io.BytesIO(b""))
+
+        client = GitHubCommentClient("ghs_dummy", opener=opener)
+        with self.assertRaises(GitHubCommentError) as ctx:
+            client._request_json("POST", "/repos/acme/widget/issues/42/comments", payload={})
+        self.assertNotIn("pull-requests: write", str(ctx.exception))
+
+    def _paged_opener(self, marker_page: int | None, total_pages: int) -> _FakeCommentOpener:
+        marker = build_comment_marker("acme/widget", 42)
+        pages: dict[int, list[dict]] = {}
+        for p in range(1, total_pages + 1):
+            pages[p] = [
+                {"id": p * 1000 + i, "body": "noise", "user": {"login": "human", "type": "User"}}
+                for i in range(100)
+            ]
+        if marker_page is not None:
+            pages[marker_page][5] = {
+                "id": 9001,
+                "body": f"{marker}\nold summary",
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "performed_via_github_app": {"slug": "github-actions"},
+            }
+
+        class _Paged(_FakeCommentOpener):
+            def __call__(self, req, timeout):  # type: ignore[no-untyped-def]
+                if req.get_method() == "GET" and "/issues/" in req.full_url and "/comments" in req.full_url:
+                    self.requests.append(("GET", req.full_url, None))
+                    page = int(req.full_url.rsplit("page=", 1)[-1])
+                    return 200, json.dumps(pages.get(page, [])).encode("utf-8")
+                return super().__call__(req, timeout)
+
+        return _Paged(self.event["pull_request"])
+
+    def _publish(self, opener: _FakeCommentOpener):  # type: ignore[no-untyped-def]
+        return publish_deduped_comment(
+            publish_enabled=True,
+            comment_payload_b64=_sample_payload_b64(),
+            event_name="pull_request",
+            repository="acme/widget",
+            event_payload=self.event,
+            trust_config=self.trust_cfg,
+            comment_client=GitHubCommentClient("ghs_dummy", opener=opener),
+        )
+
+    def test_marker_beyond_page_five_is_found_and_updated(self) -> None:
+        opener = self._paged_opener(marker_page=6, total_pages=6)
+        result = self._publish(opener)
+        self.assertEqual(result.action, "updated")
+        self.assertEqual(result.comment_id, 9001)
+        self.assertNotIn("POST", [m for m, _, _ in opener.requests])
+
+    def test_truncated_listing_without_marker_skips_instead_of_creating(self) -> None:
+        opener = self._paged_opener(marker_page=None, total_pages=40)
+        result = self._publish(opener)
+        self.assertEqual(result.action, "skipped")
+        self.assertEqual(result.reason_code, "COMMENT_LIST_TRUNCATED")
+        self.assertEqual([m for m, _, _ in opener.requests if m in ("POST", "PATCH")], [])
+
+    def test_list_allowlist_matches_page_cap(self) -> None:
+        from claude_review_gate import comment as comment_mod
+
+        base = "/repos/acme/widget/issues/42/comments?per_page=100&page="
+        for page in range(1, comment_mod.MAX_COMMENT_LIST_PAGES + 1):
+            self.assertIsNotNone(comment_mod._ALLOW_LIST_COMMENTS_RE.fullmatch(f"{base}{page}"), page)
+        for page in (0, comment_mod.MAX_COMMENT_LIST_PAGES + 1, 100):
+            self.assertIsNone(comment_mod._ALLOW_LIST_COMMENTS_RE.fullmatch(f"{base}{page}"), page)
+
     def test_comment_client_physically_blocks_approve_merge_and_graphql(self) -> None:
         client = GitHubCommentClient("ghs_dummy", opener=lambda r, t: (200, b"{}"))
         forbidden_calls = [

@@ -38,8 +38,8 @@ from .sanitize import (
 
 _ALLOW_GET_PR_RE = re.compile(r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls/[1-9][0-9]*$")
 _ALLOW_LIST_COMMENTS_RE = re.compile(
-    r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*/comments\?per_page=100&page=[1-5]$"
-)
+    r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*/comments\?per_page=100&page=(?:[1-9]|1[0-9]|20)$"
+)  # page range must stay in sync with MAX_COMMENT_LIST_PAGES
 _ALLOW_CREATE_COMMENT_RE = re.compile(
     r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*/comments$"
 )
@@ -48,8 +48,25 @@ _ALLOW_UPDATE_COMMENT_RE = re.compile(
 )
 
 
+_PERMISSION_HINT = (
+    " (hint: the publishing job needs `pull-requests: write` permission "
+    "(or `issues: write`) and a valid GITHUB_TOKEN)"
+)
+
+
 class GitHubCommentError(RuntimeError):
     """Raised when a comment publisher API call fails or violates endpoint allowlists."""
+
+
+MAX_COMMENT_LIST_PAGES = 20
+
+
+class CommentListTruncatedError(GitHubCommentError):
+    """Comment listing hit the page cap; ``comments`` holds the partial results."""
+
+    def __init__(self, message: str, comments: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.comments = comments
 
 
 class GitHubCommentClient:
@@ -117,7 +134,10 @@ class GitHubCommentClient:
         try:
             status, body = self._opener(req, self._timeout_seconds)
         except urllib.error.HTTPError as exc:
-            raise GitHubCommentError(f"GitHub {method} {path} failed with HTTP {exc.code}") from exc
+            hint = _PERMISSION_HINT if exc.code in (401, 403, 404) else ""
+            raise GitHubCommentError(
+                f"GitHub {method} {path} failed with HTTP {exc.code}{hint}"
+            ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise GitHubCommentError(f"GitHub {method} {path} failed: {exc}") from exc
 
@@ -155,11 +175,12 @@ class GitHubCommentClient:
         repository: str,
         pr_number: int,
         *,
-        max_pages: int = 5,
+        max_pages: int = MAX_COMMENT_LIST_PAGES,
     ) -> list[dict[str, Any]]:
+        """List PR comments; raise CommentListTruncatedError (with partial results) if the cap is hit."""
         repo = self._validate_repo(repository)
         pr_num = self._validate_positive_int(pr_number, "pull request number")
-        capped_pages = max(1, min(max_pages, 5))
+        capped_pages = max(1, min(max_pages, MAX_COMMENT_LIST_PAGES))
         comments: list[dict[str, Any]] = []
         for page in range(1, capped_pages + 1):
             parsed = self._request_json(
@@ -171,8 +192,11 @@ class GitHubCommentClient:
             page_items = [item for item in parsed if isinstance(item, dict)]
             comments.extend(page_items)
             if len(parsed) < 100:
-                break
-        return comments
+                return comments
+        raise CommentListTruncatedError(
+            f"PR comment listing reached the {capped_pages}-page cap with more pages possibly remaining",
+            comments,
+        )
 
     def create_issue_comment(self, repository: str, pr_number: int, body: str) -> int:
         repo = self._validate_repo(repository)
@@ -344,6 +368,10 @@ def publish_deduped_comment(
             event_ctx.repository,
             event_ctx.pr_number,
         )
+    except CommentListTruncatedError as exc:
+        existing_comments = exc.comments
+        list_truncated = True
+        truncated_detail = str(exc)
     except GitHubCommentError as exc:
         return CommentPublishResult(
             action="skipped",
@@ -351,12 +379,24 @@ def publish_deduped_comment(
             reason_detail=f"Failed to list existing PR comments for deduplication: {exc}",
             marker=marker,
         )
+    else:
+        list_truncated = False
+        truncated_detail = ""
 
     matching_comment: dict[str, Any] | None = None
     for item in existing_comments:
         if _is_owned_publisher_comment(item, marker):
             matching_comment = item
             break
+
+    if matching_comment is None and list_truncated:
+        # Never create when the owned marker might sit beyond the listed pages (fail closed).
+        return CommentPublishResult(
+            action="skipped",
+            reason_code="COMMENT_LIST_TRUNCATED",
+            reason_detail=f"Owned marker not found and comment listing was truncated; refusing to create: {truncated_detail}",
+            marker=marker,
+        )
 
     if matching_comment is not None:
         raw_id = matching_comment.get("id")
