@@ -60,6 +60,36 @@ class TestDiffParsingAndTruncationDetection(unittest.TestCase):
         self.assertIn("L10: -    return 1", numbered)
         self.assertIn("R12: +    return x", numbered)
 
+    def test_control_characters_do_not_split_patch_lines(self) -> None:
+        for eol in ("\n", "\r\n"):
+            with self.subTest(eol=repr(eol)):
+                patch = eol.join(
+                    [
+                        "@@ -1,2 +1,4 @@",
+                        " a\x0cb\u2028c",
+                        "+x\x0cy z\x85w\x1c",
+                        "+after",
+                        " tail",
+                    ]
+                )
+                df, code, msg = parse_and_verify_file_patch(
+                    filename="src/app.py",
+                    status="modified",
+                    additions=2,
+                    deletions=0,
+                    changes=2,
+                    patch_raw=patch,
+                )
+                self.assertEqual(code, "OK", msg)
+                assert df is not None
+                self.assertEqual(df.changed_new_lines, frozenset({2, 3}))
+                self.assertEqual(df.new_line_texts[0], (2, "x\x0cy z\x85w\x1c"))
+                numbered = format_numbered_patch(df).split("\n")
+                self.assertEqual(numbered[1], "  1: " + " a\x0cb\u2028c")
+                self.assertEqual(numbered[2], "R2: +x\x0cy z\x85w\x1c")
+                self.assertEqual(numbered[3], "R3: +after")
+                self.assertEqual(numbered[4], "  4:  tail")
+
     def test_pure_rename_verified_without_patch(self) -> None:
         df, code, _ = parse_and_verify_file_patch(
             filename="src/new_name.py",

@@ -86,7 +86,7 @@ def parse_and_verify_file_patch(
     if not isinstance(patch_raw, str):
         return None, "DIFF_UNAVAILABLE", f"Invalid patch type for {cleaned_name!r}"
 
-    lines = patch_raw.splitlines()
+    lines = _split_patch_lines(patch_raw)
     if not lines:
         return None, "DIFF_TRUNCATED", f"Empty patch text for {cleaned_name!r}"
 
@@ -214,6 +214,14 @@ def parse_and_verify_file_patch(
     )
 
 
+def _split_patch_lines(patch: str) -> list[str]:
+    """Split on LF only (CRLF tolerated); form feed, U+2028, etc. stay inside a line."""
+    lines = patch.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
 def format_numbered_patch(diff_file: DiffFile) -> str:
     """Render a file patch with explicit 1-based line numbers for accurate finding citations."""
     if not diff_file.patch:
@@ -224,7 +232,7 @@ def format_numbered_patch(diff_file: DiffFile) -> str:
     out: list[str] = []
     old_lineno = 0
     new_lineno = 0
-    for raw_line in diff_file.patch.splitlines():
+    for raw_line in _split_patch_lines(diff_file.patch):
         if raw_line.startswith("@@ "):
             match = HUNK_HEADER_RE.fullmatch(raw_line)
             if match:
