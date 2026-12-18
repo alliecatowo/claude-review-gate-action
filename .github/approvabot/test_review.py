@@ -80,6 +80,8 @@ class Harness(unittest.TestCase):
         self.last_payload = None
         self.bot_reviews = []
         self.bot_comments = []
+        self.later_comments = {}
+        self.comment_pages = []
         self.messages = 0
         self.stop_reason = "end_turn"
         self.verdict = dict(schema_version="1.0", defensive_review_only=True, reviewed_head_sha=HEAD,
@@ -95,6 +97,10 @@ class Harness(unittest.TestCase):
                 "/pulls/9/reviews?per_page=100": self.bot_reviews,
                 "/pulls/9/comments?per_page=100&sort=created&direction=desc": self.bot_comments,
             }
+            comments = "/pulls/9/comments?per_page=100&sort=created&direction=desc"
+            if route.startswith(comments + "&page="):
+                self.comment_pages.append(route)
+                return self.later_comments.get(int(route.rsplit("=", 1)[-1]), [])
             if route in metadata:
                 return metadata[route]
             if path.endswith("/pulls/9"):
@@ -381,6 +387,80 @@ class TestReview(Harness):
             self.assertEqual(report["comments"], [])
             self.assertIn("Restore the limit.", report["body"])
             self.assertNotIn("could not be read", report["body"])
+
+    def test_earlier_finding_on_a_later_comment_page_is_not_reposted(self):
+        self.verdict["findings"] = [FINDING]
+        [comment] = review.review(ENV)["comments"]
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        self.bot_reviews = [dict(user=bot, commit_id=old, body=f"<!-- approvabot:9:{BASE}:{old} -->\nold")]
+        thread = dict(user=bot, id=77, path="example.py", side="RIGHT", line=1,
+                      body=f"x\n\n<!-- approvabot-finding:{comment['id']} -->")
+        other = dict(user={"login": "someone"}, id=1)
+        self.bot_comments = [dict(other) for _ in range(100)]
+        self.later_comments = {2: [thread]}
+        self.pr = [deepcopy(PR) for _ in range(3)]
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertEqual(len(self.comment_pages), 1)
+
+    def test_unfinished_comment_history_posts_no_line_comments(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {p: list(self.bot_comments) for p in range(2, 12)}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), review.COMMENT_PAGES - 1)
+
+    def test_full_first_comment_page_with_empty_second_page_posts_findings(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {2: []}
+        report = review.review(ENV)
+        self.assertEqual(len(report["comments"]), 1)
+        self.assertEqual(len(self.comment_pages), 1)
+        self.assertTrue(self.comment_pages[0].endswith("&page=2"))
+
+    def test_comment_history_at_max_readable_page_cap_posts_findings(self):
+        self.verdict["findings"] = [FINDING]
+        other = dict(user={"login": "someone"}, id=1)
+        self.bot_comments = [dict(other) for _ in range(100)]
+        self.later_comments = {p: list(self.bot_comments) for p in range(2, review.COMMENT_PAGES)}
+        self.later_comments[review.COMMENT_PAGES] = [dict(other) for _ in range(99)]
+        report = review.review(ENV)
+        self.assertEqual(len(report["comments"]), 1)
+        self.assertEqual(len(self.comment_pages), review.COMMENT_PAGES - 1)
+        self.assertTrue(self.comment_pages[-1].endswith(f"&page={review.COMMENT_PAGES}"))
+
+    def test_exact_full_final_comment_page_fails_closed_without_fetching_next_page(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {p: list(self.bot_comments) for p in range(2, review.COMMENT_PAGES + 1)}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), review.COMMENT_PAGES - 1)
+        self.assertTrue(self.comment_pages[-1].endswith(f"&page={review.COMMENT_PAGES}"))
+
+    def test_oversized_later_comment_page_fails_closed(self):
+        self.verdict["findings"] = [FINDING]
+        other = dict(user={"login": "someone"}, id=1)
+        self.bot_comments = [dict(other) for _ in range(100)]
+        self.later_comments = {2: [dict(other) for _ in range(101)]}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), 1)
+
+    def test_non_list_later_comment_page_fails_closed(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {2: {"message": "unexpected"}}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), 1)
 
     def test_guards_precede_network(self):
         for key in ("PR", "HEAD_SHA", "BASE_SHA", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF",
