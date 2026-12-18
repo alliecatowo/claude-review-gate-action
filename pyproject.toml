@@ -7,6 +7,7 @@ name = "claude-review-gate"
 version = "1.0.0"
 description = "Clean-room, fail-closed, read-only GitHub Claude code reviewer gate"
 readme = "README.md"
+license = {text = "MIT OR Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = []
 
