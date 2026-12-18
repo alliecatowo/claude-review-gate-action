@@ -413,6 +413,55 @@ class TestReview(Harness):
         self.assertIn("Restore the limit.", report["body"])
         self.assertEqual(len(self.comment_pages), review.COMMENT_PAGES - 1)
 
+    def test_full_first_comment_page_with_empty_second_page_posts_findings(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {2: []}
+        report = review.review(ENV)
+        self.assertEqual(len(report["comments"]), 1)
+        self.assertEqual(len(self.comment_pages), 1)
+        self.assertTrue(self.comment_pages[0].endswith("&page=2"))
+
+    def test_comment_history_at_max_readable_page_cap_posts_findings(self):
+        self.verdict["findings"] = [FINDING]
+        other = dict(user={"login": "someone"}, id=1)
+        self.bot_comments = [dict(other) for _ in range(100)]
+        self.later_comments = {p: list(self.bot_comments) for p in range(2, review.COMMENT_PAGES)}
+        self.later_comments[review.COMMENT_PAGES] = [dict(other) for _ in range(99)]
+        report = review.review(ENV)
+        self.assertEqual(len(report["comments"]), 1)
+        self.assertEqual(len(self.comment_pages), review.COMMENT_PAGES - 1)
+        self.assertTrue(self.comment_pages[-1].endswith(f"&page={review.COMMENT_PAGES}"))
+
+    def test_exact_full_final_comment_page_fails_closed_without_fetching_next_page(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {p: list(self.bot_comments) for p in range(2, review.COMMENT_PAGES + 1)}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), review.COMMENT_PAGES - 1)
+        self.assertTrue(self.comment_pages[-1].endswith(f"&page={review.COMMENT_PAGES}"))
+
+    def test_oversized_later_comment_page_fails_closed(self):
+        self.verdict["findings"] = [FINDING]
+        other = dict(user={"login": "someone"}, id=1)
+        self.bot_comments = [dict(other) for _ in range(100)]
+        self.later_comments = {2: [dict(other) for _ in range(101)]}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), 1)
+
+    def test_non_list_later_comment_page_fails_closed(self):
+        self.verdict["findings"] = [FINDING]
+        self.bot_comments = [dict(user={"login": "someone"}, id=1) for _ in range(100)]
+        self.later_comments = {2: {"message": "unexpected"}}
+        report = review.review(ENV)
+        self.assertEqual(report["comments"], [])
+        self.assertIn("Restore the limit.", report["body"])
+        self.assertEqual(len(self.comment_pages), 1)
+
     def test_guards_precede_network(self):
         for key in ("PR", "HEAD_SHA", "BASE_SHA", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF",
                     "GITHUB_ACTOR", "GITHUB_RUN_ATTEMPT", "CI_RUN_ID",
