@@ -75,6 +75,7 @@ class Harness(unittest.TestCase):
                            repository_id="123", ref="refs/heads/main", workflow_ref=ENV["GITHUB_WORKFLOW_REF"],
                            workflow_sha=BASE, aud="https://api.anthropic.com", actor="alliecatowo")
         self.exchanges = 0
+        self.main_tip = BASE
         self.reference_paths = []
         self.references = {}
         self.last_payload = None
@@ -93,7 +94,7 @@ class Harness(unittest.TestCase):
             route = path[len("/repos/alliecatowo/claude-review-gate-action"):]
             metadata = {
                 "": {"default_branch": "main", "id": 123},
-                "/branches/main": {"commit": {"sha": BASE}},
+                "/branches/main": {"commit": {"sha": self.main_tip}},
                 "/pulls/9/reviews?per_page=100": self.bot_reviews,
                 "/pulls/9/comments?per_page=100&sort=created&direction=desc": self.bot_comments,
             }
@@ -524,6 +525,46 @@ class TestReview(Harness):
         self.diff["files"][0]["patch"] += "x" * review.MAX_PATCH_BYTES
         self.assertRaises(ValueError, review.review, ENV)
         self.assertEqual(self.messages, 0)
+
+    def assertSkips(self, reason):
+        with self.assertRaises(review.Skip) as caught:
+            review.review(ENV)
+        self.assertEqual(caught.exception.reason, reason)
+        self.assertEqual((self.exchanges, self.messages), (0, 0))
+
+    def test_limits_and_stale_revisions_skip_instead_of_failing(self):
+        cases = {
+            "PR_DRAFT": lambda: self.pr[0].update(draft=True),
+            "PR_CLOSED": lambda: self.pr[0].update(state="closed"),
+            "PR_MOVED": lambda: self.pr[0]["head"].update(sha="c" * 40),
+            "TOO_MANY_FILES": lambda: self.pr[0].update(changed_files=review.MAX_FILES + 1),
+            "BASE_MOVED": lambda: setattr(self, "main_tip", "c" * 40),
+            "REVIEW_HISTORY_FULL": lambda: self.bot_reviews.extend([{}] * 100),
+            "DIFF_TOO_LARGE": lambda: self.diff["files"][0].update(
+                patch=self.diff["files"][0]["patch"] + "x" * review.MAX_PATCH_BYTES),
+            "DIFF_TRUNCATED": lambda: self.diff.update(truncated=True),
+        }
+        for reason, mutate in cases.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                mutate()
+                self.assertSkips(reason)
+
+    def test_integrity_failures_are_not_skips(self):
+        self.pr[0]["head"]["repo"] = dict(REPO, fork=True)
+        with self.assertRaises(ValueError) as caught:
+            review.review(ENV)
+        self.assertNotIsInstance(caught.exception, review.Skip)
+        self.setUp()
+        self.verdict["reviewed_base_sha"] = "d" * 40
+        with self.assertRaises(ValueError) as caught:
+            review.review(ENV)
+        self.assertNotIsInstance(caught.exception, review.Skip)
+
+    def test_unknown_skip_reason_is_a_failure(self):
+        with self.assertRaises(ValueError) as caught:
+            review.Skip("anything from a response")
+        self.assertNotIsInstance(caught.exception, review.Skip)
 
 
 if __name__ == "__main__":
