@@ -262,12 +262,12 @@ class TestWorkflowSecurityAudit(unittest.TestCase):
                 )
                 self.assertEqual(pinned, path.read_bytes(), f"Refresh the consumer pin for {path.name}")
 
-            # Verify consumer smoke validates both head and base SHAs against the PR event.
-            smoke_verify_env = _load_yaml(SMOKE_WORKFLOW)["jobs"]["verify"]["steps"][0]["env"]
-            self.assertEqual(smoke_verify_env["EXPECTED"], "${{ github.event.pull_request.head.sha }}")
-            self.assertEqual(smoke_verify_env["ACTUAL"], "${{ needs.report.outputs.expected_head_sha }}")
-            self.assertEqual(smoke_verify_env["EXPECTED_BASE"], "${{ github.event.pull_request.base.sha }}")
-            self.assertEqual(smoke_verify_env["ACTUAL_BASE"], "${{ needs.report.outputs.expected_base_sha }}")
+        # Verify consumer smoke validates both head and base SHAs against the PR event.
+        smoke_verify_env = _load_yaml(SMOKE_WORKFLOW)["jobs"]["verify"]["steps"][0]["env"]
+        self.assertEqual(smoke_verify_env["EXPECTED"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(smoke_verify_env["ACTUAL"], "${{ needs.report.outputs.expected_head_sha }}")
+        self.assertEqual(smoke_verify_env["EXPECTED_BASE"], "${{ github.event.pull_request.base.sha }}")
+        self.assertEqual(smoke_verify_env["ACTUAL_BASE"], "${{ needs.report.outputs.expected_base_sha }}")
 
     def test_no_expression_interpolation_in_run_blocks(self) -> None:
         for wf in ALL_WORKFLOW_FILES:
@@ -435,6 +435,7 @@ class TestWorkflowSecurityAudit(unittest.TestCase):
         required = enforced["claude-review"]
         self.assertEqual(required["name"], "claude-review")
         self.assertEqual(required["with"]["mode"], "enforce")
+        self.assertNotIn("if", required)
         for path in (EXAMPLE_REPORT_ONLY, EXAMPLE_WITH_COMMENT):
             advisory = _load_yaml(path)["jobs"]["claude-review"]
             self.assertEqual(advisory["with"]["mode"], "report-only")
