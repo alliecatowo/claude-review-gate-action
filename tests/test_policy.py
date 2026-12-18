@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import unittest
+import urllib.request
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
+from claude_review_gate.cli import _config_from_env, main as cli_main
+from claude_review_gate.comment import GitHubCommentClient, publish_deduped_comment
 from claude_review_gate.models import GateConfig
 from claude_review_gate.policy import (
     context_from_github_event,
@@ -1003,6 +1009,458 @@ class TestGateDecision(unittest.TestCase):
         self.assertTrue(ro_pass.gate_passed)
         self.assertEqual(ro_pass.reason_code, "APPROVED")
         self.assertEqual(ro_pass.exit_code, 0)
+
+
+class TestConfigParsingValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.same_repo_payload = _load_fixture("pr_same_repo_opted_in.json")
+        self.ctx = context_from_github_event("pull_request", "acme/widget", self.same_repo_payload)
+
+    def test_empty_and_whitespace_numeric_and_boolean_settings_use_defaults(self) -> None:
+        for raw_val in (None, "", "   ", "\t\n"):
+            env: dict[str, str] = {}
+            if raw_val is not None:
+                env = {
+                    "CLAUDE_GATE_MAX_DIFF_BYTES": raw_val,
+                    "CLAUDE_GATE_MAX_FILES": raw_val,
+                    "CLAUDE_GATE_ALLOW_DRAFT": raw_val,
+                }
+            with self.subTest(raw_val=raw_val), mock.patch.dict(os.environ, env, clear=True):
+                cfg = _config_from_env()
+                self.assertEqual(cfg.max_diff_bytes, 120_000)
+                self.assertEqual(cfg.max_files, 40)
+                self.assertFalse(cfg.allow_draft)
+                self.assertEqual(cfg.config_errors, ())
+                ok, code, _ = validate_config(cfg)
+                self.assertTrue(ok)
+                self.assertEqual(code, "VALID")
+
+    def test_valid_numeric_and_boolean_settings_are_parsed(self) -> None:
+        for raw_bool, expected in (
+            ("1", True),
+            ("true", True),
+            ("TRUE", True),
+            (" True ", True),
+            ("yes", True),
+            ("YES", True),
+            ("0", False),
+            ("false", False),
+            ("FALSE", False),
+            (" false ", False),
+            ("no", False),
+            ("No", False),
+        ):
+            env = {
+                "CLAUDE_GATE_MAX_DIFF_BYTES": " 50000 ",
+                "CLAUDE_GATE_MAX_FILES": "+15",
+                "CLAUDE_GATE_ALLOW_DRAFT": raw_bool,
+            }
+            with self.subTest(raw_bool=raw_bool), mock.patch.dict(os.environ, env, clear=True):
+                cfg = _config_from_env()
+                self.assertEqual(cfg.max_diff_bytes, 50_000)
+                self.assertEqual(cfg.max_files, 15)
+                self.assertIs(cfg.allow_draft, expected)
+                self.assertEqual(cfg.config_errors, ())
+                ok, code, _ = validate_config(cfg)
+                self.assertTrue(ok)
+                self.assertEqual(code, "VALID")
+
+    def test_malformed_max_diff_bytes_gives_invalid_config(self) -> None:
+        for bad in ("120k", "120.5", "1e5", "120,000", "120_000", "0x10", "abc", "12 34", "+", "-", "+-5", "١٢٣٤"):
+            with self.subTest(bad=bad), mock.patch.dict(
+                os.environ, {"CLAUDE_GATE_MAX_DIFF_BYTES": bad}, clear=True
+            ):
+                cfg = _config_from_env()
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertIn("max_diff_bytes", detail)
+                self.assertIn("CLAUDE_GATE_MAX_DIFF_BYTES", detail)
+                self.assertIn(repr(bad), detail)
+                self.assertIn("integer", detail)
+                self.assertIn("[1024, 500000]", detail)
+
+                res = evaluate_preflight(self.ctx, cfg)
+                self.assertFalse(res.eligible)
+                self.assertFalse(res.config_valid)
+                self.assertEqual(res.reason_code, "INVALID_CONFIG")
+
+    def test_malformed_max_files_gives_invalid_config(self) -> None:
+        for bad in ("forty", "40.0", "40f", "1_0", "1,000", "NaN"):
+            with self.subTest(bad=bad), mock.patch.dict(
+                os.environ, {"CLAUDE_GATE_MAX_FILES": bad}, clear=True
+            ):
+                cfg = _config_from_env()
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertIn("max_files", detail)
+                self.assertIn("CLAUDE_GATE_MAX_FILES", detail)
+                self.assertIn(repr(bad), detail)
+                self.assertIn("integer", detail)
+                self.assertIn("[1, 200]", detail)
+
+                res = evaluate_preflight(self.ctx, cfg)
+                self.assertFalse(res.eligible)
+                self.assertFalse(res.config_valid)
+                self.assertEqual(res.reason_code, "INVALID_CONFIG")
+
+    def test_malformed_allow_draft_gives_invalid_config(self) -> None:
+        for bad in ("ture", "flase", "maybe", "2", "on", "off", "y", "n"):
+            with self.subTest(bad=bad), mock.patch.dict(
+                os.environ, {"CLAUDE_GATE_ALLOW_DRAFT": bad}, clear=True
+            ):
+                cfg = _config_from_env()
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertIn("allow_draft", detail)
+                self.assertIn("CLAUDE_GATE_ALLOW_DRAFT", detail)
+                self.assertIn(repr(bad), detail)
+                for accepted in ("'true'", "'false'", "'yes'", "'no'", "'1'", "'0'"):
+                    self.assertIn(accepted, detail)
+
+                res = evaluate_preflight(self.ctx, cfg)
+                self.assertFalse(res.eligible)
+                self.assertFalse(res.config_valid)
+                self.assertEqual(res.reason_code, "INVALID_CONFIG")
+
+    def test_out_of_range_numeric_settings_still_give_invalid_config(self) -> None:
+        for key, bad in (
+            ("CLAUDE_GATE_MAX_DIFF_BYTES", "0"),
+            ("CLAUDE_GATE_MAX_DIFF_BYTES", "-5"),
+            ("CLAUDE_GATE_MAX_DIFF_BYTES", "999999"),
+            ("CLAUDE_GATE_MAX_FILES", "0"),
+            ("CLAUDE_GATE_MAX_FILES", "-1"),
+            ("CLAUDE_GATE_MAX_FILES", "201"),
+        ):
+            with self.subTest(key=key, bad=bad), mock.patch.dict(os.environ, {key: bad}, clear=True):
+                cfg = _config_from_env()
+                self.assertEqual(cfg.config_errors, ())
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertIn("must be within", detail)
+
+    def test_validate_config_rejects_non_int_and_non_bool_field_types(self) -> None:
+        cases = (
+            (GateConfig(max_diff_bytes=True), "max_diff_bytes"),  # type: ignore[arg-type]
+            (GateConfig(max_files=True), "max_files"),  # type: ignore[arg-type]
+            (GateConfig(max_diff_bytes="120k"), "max_diff_bytes"),  # type: ignore[arg-type]
+            (GateConfig(allow_draft="ture"), "allow_draft"),  # type: ignore[arg-type]
+        )
+        for cfg, setting in cases:
+            with self.subTest(setting=setting, cfg=cfg):
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertIn(setting, detail)
+
+    def test_preflight_cli_rejects_malformed_settings_and_accepts_empty_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            event_file = tmp_path / "event.json"
+            event_file.write_text(json.dumps(self.same_repo_payload), encoding="utf-8")
+
+            out_bad = tmp_path / "out_bad.txt"
+            summary_bad = tmp_path / "summary_bad.md"
+            bad_env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_bad),
+                "GITHUB_STEP_SUMMARY": str(summary_bad),
+                "CLAUDE_GATE_MAX_DIFF_BYTES": "120k",
+                "CLAUDE_GATE_ALLOW_DRAFT": "ture",
+            }
+            with mock.patch.dict(os.environ, bad_env, clear=True):
+                self.assertEqual(cli_main(["preflight"]), 1)
+
+            out_kv = dict(line.split("=", 1) for line in out_bad.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(out_kv["eligible"], "false")
+            self.assertEqual(out_kv["reason_code"], "INVALID_CONFIG")
+            self.assertEqual(out_kv["config_valid"], "false")
+
+            summary_text = summary_bad.read_text(encoding="utf-8")
+            self.assertIn("INVALID_CONFIG", summary_text)
+            self.assertIn("max_diff_bytes", summary_text)
+            self.assertIn("'120k'", summary_text)
+            self.assertIn("allow_draft", summary_text)
+            self.assertIn("'ture'", summary_text)
+
+            out_files_bad = tmp_path / "out_files_bad.txt"
+            summary_files_bad = tmp_path / "summary_files_bad.md"
+            bad_files_env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_files_bad),
+                "GITHUB_STEP_SUMMARY": str(summary_files_bad),
+                "CLAUDE_GATE_MAX_FILES": "40x",
+            }
+            with mock.patch.dict(os.environ, bad_files_env, clear=True):
+                self.assertEqual(cli_main(["preflight"]), 1)
+
+            files_kv = dict(
+                line.split("=", 1) for line in out_files_bad.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(files_kv["reason_code"], "INVALID_CONFIG")
+            self.assertEqual(files_kv["config_valid"], "false")
+            self.assertIn("'40x'", summary_files_bad.read_text(encoding="utf-8"))
+
+            out_empty = tmp_path / "out_empty.txt"
+            empty_env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_empty),
+                "CLAUDE_GATE_MAX_DIFF_BYTES": "",
+                "CLAUDE_GATE_MAX_FILES": "",
+                "CLAUDE_GATE_ALLOW_DRAFT": "",
+            }
+            with mock.patch.dict(os.environ, empty_env, clear=True):
+                self.assertEqual(cli_main(["preflight"]), 0)
+
+            empty_kv = dict(
+                line.split("=", 1) for line in out_empty.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(empty_kv["eligible"], "true")
+            self.assertEqual(empty_kv["reason_code"], "ELIGIBLE")
+            self.assertEqual(empty_kv["config_valid"], "true")
+
+    def test_publish_comment_cli_rejects_malformed_boolean_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            event_file = tmp_path / "event.json"
+            event_file.write_text(json.dumps(self.same_repo_payload), encoding="utf-8")
+
+            out_bad = tmp_path / "pub_bad.txt"
+            summary_bad = tmp_path / "pub_bad.md"
+            bad_env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_bad),
+                "GITHUB_STEP_SUMMARY": str(summary_bad),
+                "CLAUDE_GATE_PUBLISH_COMMENT": "ture",
+            }
+            with mock.patch.dict(os.environ, bad_env, clear=True):
+                self.assertEqual(cli_main(["publish-comment"]), 1)
+
+            out_kv = dict(line.split("=", 1) for line in out_bad.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(out_kv["comment_action"], "skipped")
+            self.assertEqual(out_kv["reason_code"], "INVALID_CONFIG")
+            summary_text = summary_bad.read_text(encoding="utf-8")
+            self.assertIn("publish_comment", summary_text)
+            self.assertIn("'ture'", summary_text)
+
+            out_draft_bad = tmp_path / "pub_draft_bad.txt"
+            summary_draft_bad = tmp_path / "pub_draft_bad.md"
+            draft_bad_env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_draft_bad),
+                "GITHUB_STEP_SUMMARY": str(summary_draft_bad),
+                "CLAUDE_GATE_PUBLISH_COMMENT": "true",
+                "CLAUDE_GATE_ALLOW_DRAFT": "ture",
+            }
+            with mock.patch.dict(os.environ, draft_bad_env, clear=True):
+                self.assertEqual(cli_main(["publish-comment"]), 1)
+
+            draft_kv = dict(
+                line.split("=", 1) for line in out_draft_bad.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(draft_kv["reason_code"], "INVALID_CONFIG")
+            self.assertIn("allow_draft", summary_draft_bad.read_text(encoding="utf-8"))
+
+            out_empty = tmp_path / "pub_empty.txt"
+            empty_env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_empty),
+                "CLAUDE_GATE_PUBLISH_COMMENT": "",
+            }
+            with mock.patch.dict(os.environ, empty_env, clear=True):
+                self.assertEqual(cli_main(["publish-comment"]), 0)
+
+            empty_kv = dict(
+                line.split("=", 1) for line in out_empty.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(empty_kv["comment_action"], "skipped")
+            self.assertEqual(empty_kv["reason_code"], "COMMENT_DISABLED")
+
+    def test_long_secret_and_oversized_int_inputs_are_bounded_and_redacted(self) -> None:
+        for key, setting in (
+            ("CLAUDE_GATE_MAX_DIFF_BYTES", "max_diff_bytes"),
+            ("CLAUDE_GATE_MAX_FILES", "max_files"),
+        ):
+            for oversized in ("9" * 4000, "9" * 5000):
+                with self.subTest(key=key, length=len(oversized)), mock.patch.dict(
+                    os.environ, {key: oversized}, clear=True
+                ):
+                    cfg = _config_from_env()
+                    ok, code, detail = validate_config(cfg)
+                    self.assertFalse(ok)
+                    self.assertEqual(code, "INVALID_CONFIG")
+                    self.assertIn(setting, detail)
+                    self.assertIn("...", detail)
+                    self.assertLess(len(detail), 300)
+
+        for key, secret_val in (
+            ("CLAUDE_GATE_MAX_DIFF_BYTES", "sk-ant-secretvalue12345"),
+            ("CLAUDE_GATE_ALLOW_DRAFT", "ghp_1234567890abcdef123456"),
+        ):
+            with self.subTest(key=key), mock.patch.dict(os.environ, {key: secret_val}, clear=True):
+                cfg = _config_from_env()
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertIn("[REDACTED]", detail)
+                self.assertNotIn(secret_val, detail)
+
+    def test_validate_config_rejects_malformed_config_errors_metadata(self) -> None:
+        bad_configs = (
+            GateConfig(config_errors="oops"),  # type: ignore[arg-type]
+            GateConfig(config_errors=("",)),
+            GateConfig(config_errors=("   ",)),
+            GateConfig(config_errors=(123,)),  # type: ignore[arg-type]
+        )
+        for cfg in bad_configs:
+            with self.subTest(config_errors=cfg.config_errors):
+                ok, code, detail = validate_config(cfg)
+                self.assertFalse(ok)
+                self.assertEqual(code, "INVALID_CONFIG")
+                self.assertEqual(detail, "Malformed configuration error metadata")
+
+    def test_review_cli_rejects_malformed_config_without_network_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            event_file = tmp_path / "event.json"
+            event_file.write_text(json.dumps(self.same_repo_payload), encoding="utf-8")
+            out_file = tmp_path / "review_out.txt"
+            summary_file = tmp_path / "review_summary.md"
+            env = {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": "acme/widget",
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(out_file),
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+                "CLAUDE_GATE_MAX_DIFF_BYTES": "120k",
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")),
+            ):
+                self.assertEqual(cli_main(["review"]), 0)
+
+            out_kv = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(out_kv["verdict"], "FAIL")
+            self.assertEqual(out_kv["reason_code"], "INVALID_CONFIG")
+            self.assertEqual(out_kv["exact_head_verified"], "false")
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("INVALID_CONFIG", summary_text)
+            self.assertIn("max_diff_bytes", summary_text)
+            self.assertIn("'120k'", summary_text)
+
+    def test_gate_cli_malformed_upstream_outputs_fail_closed_without_crashing(self) -> None:
+        base_env = {
+            "GITHUB_REPOSITORY": "acme/widget",
+            "PR_REPOSITORY": "acme/widget",
+            "PR_NUMBER": "42",
+            "CLAUDE_GATE_MODE": "enforce",
+            "CLAUDE_GATE_PROVIDER": "anthropic",
+            "CLAUDE_GATE_MODEL": VALID_MODEL,
+            "PREFLIGHT_RESULT": "success",
+            "PREFLIGHT_ELIGIBLE": "true",
+            "PREFLIGHT_REASON_CODE": "ELIGIBLE",
+            "EXPECTED_HEAD_SHA": "a" * 40,
+            "EXPECTED_BASE_SHA": "b" * 40,
+            "REVIEW_RESULT": "success",
+            "REVIEW_VERDICT": "PASS",
+            "REVIEW_REASON_CODE": "APPROVED",
+            "REVIEWED_HEAD_SHA": "a" * 40,
+            "REVIEWED_BASE_SHA": "b" * 40,
+            "EXACT_HEAD_VERIFIED": "true",
+            "BLOCKING_COUNT": "0",
+            "REVIEW_PROVIDER": "anthropic",
+            "REVIEW_MODEL": VALID_MODEL,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            for mode, expected_exit in (("enforce", 1), ("report-only", 0)):
+                out_elig = tmp_path / f"gate_elig_{mode}.txt"
+                sum_elig = tmp_path / f"gate_elig_{mode}.md"
+                env_elig = {
+                    **base_env,
+                    "CLAUDE_GATE_MODE": mode,
+                    "GITHUB_OUTPUT": str(out_elig),
+                    "GITHUB_STEP_SUMMARY": str(sum_elig),
+                    "PREFLIGHT_ELIGIBLE": "maybe",
+                }
+                with mock.patch.dict(os.environ, env_elig, clear=True):
+                    self.assertEqual(cli_main(["gate"]), expected_exit)
+                kv_elig = dict(line.split("=", 1) for line in out_elig.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(kv_elig["verdict"], "FAIL")
+                self.assertEqual(kv_elig["gate_passed"], "false")
+                self.assertEqual(kv_elig["comment_payload_b64"], "")
+                self.assertTrue(sum_elig.read_text(encoding="utf-8").strip())
+
+                out_ver = tmp_path / f"gate_ver_{mode}.txt"
+                sum_ver = tmp_path / f"gate_ver_{mode}.md"
+                env_ver = {
+                    **base_env,
+                    "CLAUDE_GATE_MODE": mode,
+                    "GITHUB_OUTPUT": str(out_ver),
+                    "GITHUB_STEP_SUMMARY": str(sum_ver),
+                    "EXACT_HEAD_VERIFIED": "ture",
+                }
+                with mock.patch.dict(os.environ, env_ver, clear=True):
+                    self.assertEqual(cli_main(["gate"]), expected_exit)
+                kv_ver = dict(line.split("=", 1) for line in out_ver.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(kv_ver["verdict"], "FAIL")
+                self.assertEqual(kv_ver["reason_code"], "HEAD_SHA_MISMATCH_VERDICT")
+                self.assertEqual(kv_ver["gate_passed"], "false")
+                self.assertIn("HEAD_SHA_MISMATCH_VERDICT", sum_ver.read_text(encoding="utf-8"))
+
+            out_pr = tmp_path / "gate_pr_bad.txt"
+            sum_pr = tmp_path / "gate_pr_bad.md"
+            env_pr = {
+                **base_env,
+                "GITHUB_OUTPUT": str(out_pr),
+                "GITHUB_STEP_SUMMARY": str(sum_pr),
+                "PR_NUMBER": "abc",
+            }
+            with mock.patch.dict(os.environ, env_pr, clear=True):
+                self.assertEqual(cli_main(["gate"]), 0)
+            kv_pr = dict(line.split("=", 1) for line in out_pr.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(kv_pr["verdict"], "PASS")
+            self.assertEqual(kv_pr["gate_passed"], "true")
+            self.assertEqual(kv_pr["comment_payload_b64"], "")
+
+    def test_publish_deduped_comment_direct_caller_preserves_config_errors(self) -> None:
+        with mock.patch.dict(os.environ, {"CLAUDE_GATE_ALLOW_DRAFT": "ture"}, clear=True):
+            cfg = _config_from_env()
+        client = GitHubCommentClient(
+            "ghs_dummy",
+            opener=mock.Mock(side_effect=AssertionError("no network")),
+        )
+        res = publish_deduped_comment(
+            publish_enabled=True,
+            comment_payload_b64="dummy",
+            event_name="pull_request",
+            repository="acme/widget",
+            event_payload=self.same_repo_payload,
+            trust_config=cfg,
+            comment_client=client,
+        )
+        self.assertEqual(res.action, "skipped")
+        self.assertEqual(res.reason_code, "INVALID_CONFIG")
+        self.assertIn("allow_draft", res.reason_detail)
+        self.assertIn("'ture'", res.reason_detail)
+        client._opener.assert_not_called()
 
 
 if __name__ == "__main__":

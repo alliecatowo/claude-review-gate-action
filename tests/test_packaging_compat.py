@@ -313,8 +313,9 @@ class TestPublicInputDefaultsMatchPolicy(unittest.TestCase):
 
         inputs = _on_block(_load_yaml(REUSABLE_WORKFLOW))["workflow_call"]["inputs"]
         engine_defaults = GateConfig()
-        self.assertEqual(set(inputs), {field.name for field in fields(GateConfig)})
-        for field in fields(GateConfig):
+        input_fields = [f for f in fields(GateConfig) if f.metadata.get("workflow_input", True)]
+        self.assertEqual(set(inputs), {field.name for field in input_fields})
+        for field in input_fields:
             with self.subTest(input=field.name):
                 self.assertIn(field.name, inputs, "every GateConfig field must be a public workflow input")
                 declared = inputs[field.name]["default"]

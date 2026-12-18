@@ -61,6 +61,13 @@ def validate_config(
     """Validate gate configuration; fail closed on any invalid or unsafe value."""
     active_registry = registry or DEFAULT_REGISTRY
 
+    if config.config_errors:
+        if not isinstance(config.config_errors, tuple) or not all(
+            isinstance(err, str) and err.strip() for err in config.config_errors
+        ):
+            return False, "INVALID_CONFIG", "Malformed configuration error metadata"
+        return False, "INVALID_CONFIG", "; ".join(err.strip() for err in config.config_errors)
+
     if config.mode not in ALLOWED_MODES:
         return (
             False,
@@ -125,17 +132,35 @@ def validate_config(
             f"Invalid model identifier {cleaned_model!r}",
         )
 
+    if isinstance(config.max_diff_bytes, bool) or not isinstance(config.max_diff_bytes, int):
+        return (
+            False,
+            "INVALID_CONFIG",
+            f"Invalid max_diff_bytes value {config.max_diff_bytes!r}; expected an integer within [1024, 500000]",
+        )
     if not (1024 <= config.max_diff_bytes <= 500_000):
         return (
             False,
             "INVALID_CONFIG",
             f"max_diff_bytes ({config.max_diff_bytes}) must be within [1024, 500000]",
         )
+    if isinstance(config.max_files, bool) or not isinstance(config.max_files, int):
+        return (
+            False,
+            "INVALID_CONFIG",
+            f"Invalid max_files value {config.max_files!r}; expected an integer within [1, 200]",
+        )
     if not (1 <= config.max_files <= 200):
         return (
             False,
             "INVALID_CONFIG",
             f"max_files ({config.max_files}) must be within [1, 200]",
+        )
+    if not isinstance(config.allow_draft, bool):
+        return (
+            False,
+            "INVALID_CONFIG",
+            f"Invalid allow_draft value {config.allow_draft!r}; expected a boolean (true/false)",
         )
     if not config.allowed_associations:
         return False, "INVALID_CONFIG", "allowed_associations must not be empty"
