@@ -6,6 +6,7 @@ Either way verify_engine() requires the pinned digest.
 
 from copy import deepcopy
 import base64
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -379,6 +380,551 @@ class TestReview(Harness):
                                          description="A negative limit never expires.")]
         report = review.review(ENV)
         self.assertIn("A negative limit never expires.", report["comments"][0]["body"])
+
+    def test_second_head_suppresses_unchanged_unanchored_body_finding(self):
+        patch_text = "@@ -1,3 +1,3 @@\n keep = 0\n-value = 1\n+value = 2\n other = 0"
+        unanchored = dict(FINDING, line=1, evidence="keep = 0", title="Missing guard",
+                          description="Context line lacks guard.", recommendation="Check the precondition.")
+        self.diff["files"][0]["patch"] = patch_text
+        self.verdict["findings"] = [unanchored]
+        first = review.review(ENV)
+        self.assertEqual(first["comments"], [])
+        self.assertIn("Missing guard", first["body"])
+        self.assertIn("`example.py`", first["body"])
+        self.assertNotIn("<!--", first["body"])
+        self.assertNotIn("<!--", first["fallback"])
+
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        receipt = hashlib.sha256(f"9:{BASE}:{old}".encode()).hexdigest()
+        cases = (
+            ("receipt", [dict(user=bot, commit_id=old, state="COMMENTED",
+                              body=f"<!-- approvabot:{receipt} -->\n{first['body']}")], True),
+            ("crlf receipt", [dict(user=bot, commit_id=old, state="COMMENTED",
+                                   body=f"<!-- approvabot:{receipt} -->\r\n" + first["body"].replace("\n", "\r\n"))], True),
+            ("legacy marker", [dict(user=bot, commit_id=old, state="COMMENTED",
+                                    body=f"<!-- approvabot:9:{BASE}:{old} -->\n{first['body']}")], True),
+            ("other author", [dict(user={"login": "someone"}, commit_id=old, state="COMMENTED",
+                                   body=f"<!-- approvabot:{receipt} -->\n{first['body']}")], False),
+            ("missing user", [dict(user=None, commit_id=old, state="COMMENTED",
+                                   body=f"<!-- approvabot:{receipt} -->\n{first['body']}")], False),
+            ("no marker", [dict(user=bot, commit_id=old, state="COMMENTED", body=first["body"])], False),
+            ("pending review", [dict(user=bot, commit_id=old, state="PENDING",
+                                     body=f"<!-- approvabot:{receipt} -->\n{first['body']}")], False),
+            ("dismissed review", [dict(user=bot, commit_id=old, state="DISMISSED",
+                                       body=f"<!-- approvabot:{receipt} -->\n{first['body']}")], False),
+            ("receipt without newline", [dict(user=bot, commit_id=old, state="COMMENTED",
+                                              body=f"<!-- approvabot:{receipt} -->{first['body']}")], False),
+            ("legacy wrong pr", [dict(user=bot, commit_id=old, state="COMMENTED",
+                                      body=f"<!-- approvabot:10:{BASE}:{old} -->\n{first['body']}")], False),
+            ("legacy wrong commit", [dict(user=bot, commit_id="d" * 40, state="COMMENTED",
+                                          body=f"<!-- approvabot:9:{BASE}:{old} -->\n{first['body']}")], False),
+        )
+        for name, reviews, suppressed in cases:
+            with self.subTest(name=name):
+                self.pr = [deepcopy(PR) for _ in range(3)]
+                self.bot_reviews = reviews
+                self.verdict["findings"] = [unanchored]
+                report = review.review(ENV)
+                self.assertEqual(report["comments"], [])
+                if suppressed:
+                    self.assertEqual((report["body"], report["fallback"]), ("", ""))
+                else:
+                    self.assertIn("Missing guard", report["body"])
+
+    def test_materially_changed_body_finding_is_shown_on_later_push(self):
+        patch_text = "@@ -1,3 +1,3 @@\n keep = 0\n-value = 1\n+value = 2\n other = 0"
+        unanchored = dict(FINDING, line=1, evidence="keep = 0", title="Missing guard",
+                          description="Context line lacks guard.", recommendation="Check the precondition.")
+        self.diff["files"][0]["patch"] = patch_text
+        self.verdict["findings"] = [unanchored]
+        first = review.review(ENV)
+
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        receipt = hashlib.sha256(f"9:{BASE}:{old}".encode()).hexdigest()
+        prior_review = [dict(user=bot, commit_id=old, state="COMMENTED",
+                             body=f"<!-- approvabot:{receipt} -->\n{first['body']}")]
+
+        for change, expected in (
+            ({"description": "Context line now panics on empty input."}, "panics on empty input"),
+            ({"recommendation": "Return early when empty."}, "Return early when empty"),
+            ({"title": "Missing empty check"}, "Missing empty check"),
+        ):
+            with self.subTest(change=change):
+                self.pr = [deepcopy(PR) for _ in range(3)]
+                self.bot_reviews = prior_review
+                self.verdict["findings"] = [dict(unanchored, **change)]
+                report = review.review(ENV)
+                self.assertEqual(report["comments"], [])
+                self.assertIn(expected, report["body"])
+
+        # Mixed review: unchanged body finding is suppressed while new body and inline findings post.
+        second_unanchored = dict(FINDING, line=3, evidence="other = 0", title="Unchecked tail",
+                                 description="Trailing context lacks check.", recommendation="Validate tail.")
+        self.pr = [deepcopy(PR) for _ in range(3)]
+        self.bot_reviews = prior_review
+        self.verdict["findings"] = [unanchored, second_unanchored, dict(FINDING, line=2)]
+        report = review.review(ENV)
+        self.assertNotIn("Missing guard", report["body"] + report["fallback"])
+        self.assertIn("Unchecked tail", report["body"])
+        self.assertEqual(len(report["comments"]), 1)
+        self.assertIn("Wrong limit", report["comments"][0]["body"])
+
+    def test_second_head_suppresses_unchanged_overflow_body_findings_and_keeps_inline_dedup(self):
+        added = ["value = 2"] + [f"item_{n} = compute({n})" for n in range(2, 13)]
+        patch_text = "@@ -1,1 +1,12 @@\n-value = 1\n" + "\n".join(f"+{row}" for row in added)
+        findings = [dict(FINDING, line=n, evidence=added[n - 1], title=f"Defect {n}",
+                         description=f"Breaks {n}.", recommendation=f"Fix {n}.")
+                    for n in range(1, 13)]
+
+        def reset_pr():
+            self.pr = [dict(deepcopy(PR), additions=12, deletions=1, changed_files=1) for _ in range(3)]
+            self.diff["files"][0].update(additions=12, deletions=1, changes=13, patch=patch_text)
+
+        reset_pr()
+        self.verdict["findings"] = findings
+        first = review.review(ENV)
+        self.assertEqual(len(first["comments"]), 10)
+        self.assertIn("Breaks 11.", first["body"])
+        self.assertIn("Breaks 12.", first["body"])
+        self.assertNotIn("Breaks 1.", first["body"])
+
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        receipt = hashlib.sha256(f"9:{BASE}:{old}".encode()).hexdigest()
+        prior_comments = [dict(user=bot, id=i, path=c["path"], side=c["side"], line=c["line"],
+                               body=f"x\n\n<!-- approvabot-finding:{c['id']} -->")
+                          for i, c in enumerate(first["comments"], 10)]
+        prior_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                              body=f"<!-- approvabot:{receipt} -->\n" + first["body"].replace(HEAD, old))]
+
+        reset_pr()
+        self.bot_comments = prior_comments
+        self.bot_reviews = prior_reviews
+        self.verdict["findings"] = findings
+        unchanged = review.review(ENV)
+        self.assertEqual((unchanged["comments"], unchanged["body"], unchanged["fallback"]), ([], "", ""))
+
+        # One materially changed finding posts while the 10 inline and 1 unchanged overflow stay suppressed.
+        reset_pr()
+        self.bot_comments = prior_comments
+        self.bot_reviews = prior_reviews
+        updated = list(findings)
+        updated[-1] = dict(findings[-1], description="Breaks 12 in a new way.")
+        self.verdict["findings"] = updated
+        changed = review.review(ENV)
+        self.assertEqual(len(changed["comments"]), 1)
+        self.assertIn("Breaks 12 in a new way.", changed["comments"][0]["body"])
+        self.assertEqual(changed["body"], "")
+        for n in range(1, 12):
+            self.assertNotIn(f"Breaks {n}.", changed["fallback"])
+
+        # Unreadable comment history still suppresses findings already posted in an earlier review body.
+        reset_pr()
+        self.bot_comments = {"message": "error"}
+        self.bot_reviews = prior_reviews
+        self.verdict["findings"] = findings
+        fallback_only = review.review(ENV)
+        self.assertEqual(fallback_only["comments"], [])
+        self.assertIn("Breaks 1.", fallback_only["body"])
+        self.assertNotIn("Breaks 11.", fallback_only["body"])
+        self.assertNotIn("Breaks 12.", fallback_only["body"])
+
+    def test_body_finding_keys_handles_formatting_side_and_non_finding_text(self):
+        self.assertEqual(review.body_finding_keys(None), [])
+        self.assertEqual(review.body_finding_keys(""), [])
+        self.assertEqual(review.body_finding_keys("Just a note."), [])
+
+        right_11 = (
+            "**Wrong limit** · [`example.py:11`](https://github.com/"
+            f"{review.REPO}/blob/{HEAD}/example.py#L11)\n\n"
+            f"Check @{chr(0x200B)}someone and #{chr(0x200B)}12.\n\n"
+            "**Fix:** Restore the limit."
+        )
+        right_15 = (
+            "**Wrong limit** · [`example.py:15`](https://github.com/"
+            f"{review.REPO}/blob/{BASE}/example.py#L15)\r\n\r\n"
+            "Check @someone and #12.\r\n\r\n"
+            "**Fix:** Restore the limit."
+        )
+        left_11 = (
+            "**Wrong limit** · [`example.py:11 (removed)`](https://github.com/"
+            f"{review.REPO}/blob/{HEAD}/example.py#L11)\n\n"
+            "Check @someone and #12.\n\n"
+            "**Fix:** Restore the limit."
+        )
+        left_19 = (
+            "**Wrong limit** · [`example.py:19 (removed)`](https://github.com/"
+            f"{review.REPO}/blob/{BASE}/example.py#L19)\n\n"
+            "Check @someone and #12.\n\n"
+            "**Fix:** Restore the limit."
+        )
+        self.assertEqual(review.body_finding_keys(right_11), review.body_finding_keys(right_15))
+        self.assertEqual(review.body_finding_keys(left_11), review.body_finding_keys(left_19))
+        self.assertNotEqual(review.body_finding_keys(right_11), review.body_finding_keys(left_11))
+        self.assertEqual(len(review.body_finding_keys(right_11)), 1)
+
+        md_plain = (
+            "**Docs drift** · [`style/[legacy] (theme)#1?%é.md:3`](https://github.com/"
+            f"{review.REPO}/blob/{HEAD}/style/%5Blegacy%5D%20%28theme%29%231%3F%25%C3%A9.md?plain=1#L3)\n\n"
+            "Heading disagrees.\n\n"
+            "**Fix:** Update the doc."
+        )
+        md_other_line = (
+            "**Docs drift** · `style/[legacy] (theme)#1?%é.md:9`\n\n"
+            "Heading disagrees.\n\n"
+            "**Fix:** Update the doc."
+        )
+        self.assertEqual(review.body_finding_keys(md_plain), review.body_finding_keys(md_other_line))
+
+        related_issue = f"[Issue #11](https://github.com/{review.REPO}/issues/11)"
+        related_pr = f"[PR #22](https://github.com/{review.REPO}/pull/22)"
+        multi = "\n\n".join(("Preamble", right_11, related_issue, "---", md_plain))
+        keys_with_issue = review.body_finding_keys(multi)
+        self.assertEqual(len(keys_with_issue), 2)
+        self.assertEqual(keys_with_issue[1], review.body_finding_keys(md_plain)[0])
+        self.assertNotEqual(keys_with_issue[0], review.body_finding_keys(right_11)[0])
+        self.assertNotEqual(keys_with_issue[0],
+                            review.body_finding_keys(f"{right_11}\n\n{related_pr}")[0])
+
+    def test_body_dedup_covers_fallback_to_inline_line_shift_left_side_and_related(self):
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        receipt = hashlib.sha256(f"9:{BASE}:{old}".encode()).hexdigest()
+
+        # Push 1 posts an anchored finding in the review body (e.g. unreadable comments fallback).
+        self.bot_comments = {"message": "error"}
+        self.verdict["findings"] = [FINDING]
+        first = review.review(ENV)
+        self.assertEqual(first["comments"], [])
+        self.assertIn("Wrong limit", first["body"])
+
+        # Push 2 has readable comments and the same finding shifted to line 2; it must stay suppressed.
+        shifted_patch = "@@ -1 +1,2 @@\n-value = 1\n+prep = 0\n+value = 2"
+        self.pr = [dict(deepcopy(PR), additions=2, deletions=1) for _ in range(3)]
+        self.diff = deepcopy(DIFF)
+        self.diff["files"][0].update(additions=2, deletions=1, changes=3, patch=shifted_patch)
+        self.bot_comments = []
+        self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt} -->\n" + first["body"].replace(HEAD, old))]
+        self.verdict["findings"] = [dict(FINDING, line=2)]
+        shifted = review.review(ENV)
+        self.assertEqual((shifted["comments"], shifted["body"], shifted["fallback"]), ([], "", ""))
+
+        # LEFT (removed) body finding suppresses an unchanged LEFT repeat, but never a RIGHT finding.
+        left_finding = dict(FINDING, side="LEFT", evidence="value = 1")
+        with patch("review.base_reader", return_value=lambda name: None):
+            self.pr = [deepcopy(PR) for _ in range(3)]
+            self.diff = deepcopy(DIFF)
+            self.diff["merge_base_commit"] = {"sha": old}
+            self.bot_comments = {"message": "error"}
+            self.bot_reviews = []
+            self.verdict["findings"] = [left_finding]
+            left_first = review.review(ENV)
+            self.assertIn("`example.py:1 (removed)`", left_first["body"])
+
+            prior_left = [dict(user=bot, commit_id=old, state="COMMENTED",
+                               body=f"<!-- approvabot:{receipt} -->\n{left_first['body']}")]
+            self.pr = [deepcopy(PR) for _ in range(3)]
+            self.bot_comments = []
+            self.bot_reviews = prior_left
+            self.verdict["findings"] = [left_finding]
+            left_repeat = review.review(ENV)
+            self.assertEqual((left_repeat["comments"], left_repeat["body"], left_repeat["fallback"]), ([], "", ""))
+
+            self.pr = [deepcopy(PR) for _ in range(3)]
+            self.bot_comments = []
+            self.bot_reviews = prior_left
+            self.verdict["findings"] = [FINDING]
+            right_after_left = review.review(ENV)
+            self.assertEqual(len(right_after_left["comments"]), 1)
+            self.assertIn("Wrong limit", right_after_left["comments"][0]["body"])
+
+        # Unanchored body finding with a verified related link and @/# prose deduplicates when unchanged.
+        patch_text = "@@ -1,3 +1,3 @@\n keep = 0\n-value = 1\n+value = 2\n other = 0"
+        entry = self.fixture_reference(11)
+        unanchored = dict(FINDING, line=1, evidence="keep = 0", title="Missing guard",
+                          description="Check @someone and #12 before proceeding.",
+                          recommendation="Restore the guard.",
+                          related={"number": 11, "title": entry["title"]})
+        self.pr = [dict(deepcopy(PR), body="ApprovaBot context: #11") for _ in range(3)]
+        self.diff = deepcopy(DIFF)
+        self.diff["files"][0]["patch"] = patch_text
+        self.bot_comments = []
+        self.bot_reviews = []
+        self.verdict["findings"] = [unanchored]
+        rel_first = review.review(ENV)
+        self.assertEqual(rel_first["comments"], [])
+        self.assertIn(f"[Issue #11]({entry['html_url']})", rel_first["body"])
+
+        prior_rel = [dict(user=bot, commit_id=old, state="COMMENTED",
+                          body=f"<!-- approvabot:{receipt} -->\n{rel_first['body']}")]
+        self.pr = [dict(deepcopy(PR), body="ApprovaBot context: #11") for _ in range(3)]
+        self.bot_reviews = prior_rel
+        self.verdict["findings"] = [unanchored]
+        rel_repeat = review.review(ENV)
+        self.assertEqual((rel_repeat["comments"], rel_repeat["body"], rel_repeat["fallback"]), ([], "", ""))
+
+        self.pr = [deepcopy(PR) for _ in range(3)]
+        self.bot_reviews = prior_rel
+        self.verdict["findings"] = [{k: v for k, v in unanchored.items() if k != "related"}]
+        rel_dropped = review.review(ENV)
+        self.assertEqual(rel_dropped["comments"], [])
+        self.assertIn("Missing guard", rel_dropped["body"])
+
+    def test_left_body_dedup_handles_anchored_unanchored_and_renamed_transitions(self):
+        patch_text = "@@ -1,3 +1,2 @@\n-value = 1\n-other = 1\n-value = 1\n+value = 2\n+other = 2"
+        anchored_left = dict(FINDING, line=1, side="LEFT", evidence="value = 1")
+        unanchored_left = dict(FINDING, line=2, side="LEFT", evidence="value = 1")
+        anchored_right = dict(FINDING, line=1, side="RIGHT", evidence="value = 2")
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        receipt = hashlib.sha256(f"9:{BASE}:{old}".encode()).hexdigest()
+
+        def set_pr_diff(**file_updates):
+            self.pr = [dict(deepcopy(PR), additions=2, deletions=3) for _ in range(3)]
+            self.diff = deepcopy(DIFF)
+            self.diff["files"][0].update(additions=2, deletions=3, changes=5, patch=patch_text, **file_updates)
+
+        # Anchored LEFT in prior body suppresses unanchored LEFT on later push.
+        set_pr_diff()
+        self.bot_comments = {"message": "error"}
+        self.verdict["findings"] = [anchored_left]
+        first_anchored = review.review(ENV)
+        self.assertIn("`example.py:1 (removed)`", first_anchored["body"])
+
+        set_pr_diff()
+        self.bot_comments = []
+        self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt} -->\n{first_anchored['body']}")]
+        self.verdict["findings"] = [unanchored_left]
+        repeat_unanchored = review.review(ENV)
+        self.assertEqual((repeat_unanchored["comments"], repeat_unanchored["body"], repeat_unanchored["fallback"]),
+                         ([], "", ""))
+
+        # Unanchored LEFT in prior body suppresses anchored LEFT on later push.
+        set_pr_diff()
+        self.bot_comments = []
+        self.bot_reviews = []
+        self.verdict["findings"] = [unanchored_left]
+        first_unanchored = review.review(ENV)
+        self.assertEqual(first_unanchored["comments"], [])
+        self.assertIn("`example.py`", first_unanchored["body"])
+
+        set_pr_diff()
+        self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt} -->\n{first_unanchored['body']}")]
+        self.verdict["findings"] = [anchored_left]
+        repeat_anchored = review.review(ENV)
+        self.assertEqual((repeat_anchored["comments"], repeat_anchored["body"], repeat_anchored["fallback"]),
+                         ([], "", ""))
+
+        # Anchored linked RIGHT in prior body must not suppress anchored LEFT with identical wording.
+        set_pr_diff()
+        self.bot_comments = {"message": "error"}
+        self.bot_reviews = []
+        self.verdict["findings"] = [anchored_right]
+        right_first = review.review(ENV)
+        self.assertIn(f"[`example.py:1`](https://github.com/{review.REPO}/blob/{HEAD}/example.py#L1)",
+                      right_first["body"])
+
+        set_pr_diff()
+        self.bot_comments = []
+        self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt} -->\n" + right_first["body"].replace(HEAD, old))]
+        self.verdict["findings"] = [anchored_left]
+        left_after_right = review.review(ENV)
+        self.assertEqual(len(left_after_right["comments"]), 1)
+        self.assertIn("Wrong limit", left_after_right["comments"][0]["body"])
+
+        # Renamed file LEFT transitions across merge_base presence and anchored <-> unanchored.
+        with patch("review.base_reader", return_value=lambda name: None):
+            set_pr_diff(filename="new.py", status="renamed", previous_filename="old.py")
+            self.diff["merge_base_commit"] = {"sha": old}
+            self.bot_comments = {"message": "error"}
+            self.bot_reviews = []
+            self.verdict["findings"] = [dict(anchored_left, file="new.py")]
+            renamed_first = review.review(ENV)
+            self.assertIn(f"[`old.py:1 (removed)`](https://github.com/{review.REPO}/blob/{old}/old.py#L1)",
+                          renamed_first["body"])
+
+            prior_renamed = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                  body=f"<!-- approvabot:{receipt} -->\n{renamed_first['body']}")]
+            # Missing merge_base on push 2 falls back to new.py:1 (removed), still suppressed.
+            set_pr_diff(filename="new.py", status="renamed", previous_filename="old.py")
+            self.bot_comments = {"message": "error"}
+            self.bot_reviews = prior_renamed
+            self.verdict["findings"] = [dict(anchored_left, file="new.py")]
+            no_mb_repeat = review.review(ENV)
+            self.assertEqual((no_mb_repeat["comments"], no_mb_repeat["body"], no_mb_repeat["fallback"]),
+                             ([], "", ""))
+
+            # Unanchored LEFT on push 2 is also suppressed.
+            set_pr_diff(filename="new.py", status="renamed", previous_filename="old.py")
+            self.diff["merge_base_commit"] = {"sha": old}
+            self.bot_comments = []
+            self.bot_reviews = prior_renamed
+            self.verdict["findings"] = [dict(unanchored_left, file="new.py")]
+            unanchored_renamed = review.review(ENV)
+            self.assertEqual((unanchored_renamed["comments"], unanchored_renamed["body"],
+                              unanchored_renamed["fallback"]), ([], "", ""))
+
+            # Reverse: unanchored LEFT on renamed file suppresses anchored LEFT on old.py.
+            set_pr_diff(filename="new.py", status="renamed", previous_filename="old.py")
+            self.diff["merge_base_commit"] = {"sha": old}
+            self.bot_comments = []
+            self.bot_reviews = []
+            self.verdict["findings"] = [dict(unanchored_left, file="new.py")]
+            renamed_unanchored = review.review(ENV)
+            self.assertIn("`new.py`", renamed_unanchored["body"])
+
+            set_pr_diff(filename="new.py", status="renamed", previous_filename="old.py")
+            self.diff["merge_base_commit"] = {"sha": old}
+            self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                     body=f"<!-- approvabot:{receipt} -->\n{renamed_unanchored['body']}")]
+            self.verdict["findings"] = [dict(anchored_left, file="new.py")]
+            renamed_anchored_repeat = review.review(ENV)
+            self.assertEqual((renamed_anchored_repeat["comments"], renamed_anchored_repeat["body"],
+                              renamed_anchored_repeat["fallback"]), ([], "", ""))
+
+    def test_body_dedup_handles_colon_digit_filenames_without_false_suppression(self):
+        patch_text = "@@ -1,2 +1,2 @@\n keep = 0\n-value = 1\n+value = 2"
+        old = "c" * 40
+        bot = {"login": "github-actions[bot]"}
+        receipt = hashlib.sha256(f"9:{BASE}:{old}".encode()).hexdigest()
+
+        def set_file(name):
+            self.pr = [deepcopy(PR) for _ in range(3)]
+            self.diff = deepcopy(DIFF)
+            self.diff["files"][0].update(filename=name, patch=patch_text)
+
+        unanchored_colon = dict(FINDING, file="data:42", line=1, evidence="keep = 0")
+        anchored_colon = dict(FINDING, file="data:42", line=2, evidence="value = 2")
+        unanchored_plain = dict(FINDING, file="data", line=1, evidence="keep = 0")
+
+        # Unanchored data:42 -> anchored data:42:2 is suppressed.
+        set_file("data:42")
+        self.bot_comments = []
+        self.verdict["findings"] = [unanchored_colon]
+        first_unanchored = review.review(ENV)
+        self.assertIn("`data:42`", first_unanchored["body"])
+
+        set_file("data:42")
+        self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt} -->\n{first_unanchored['body']}")]
+        self.verdict["findings"] = [anchored_colon]
+        repeat_anchored = review.review(ENV)
+        self.assertEqual((repeat_anchored["comments"], repeat_anchored["body"], repeat_anchored["fallback"]),
+                         ([], "", ""))
+
+        # Anchored linked data:42:2 -> unanchored data:42 is suppressed.
+        set_file("data:42")
+        self.bot_comments = {"message": "error"}
+        self.bot_reviews = []
+        self.verdict["findings"] = [anchored_colon]
+        first_linked = review.review(ENV)
+        self.assertIn(f"[`data:42:2`](https://github.com/{review.REPO}/blob/{HEAD}/data%3A42#L2)",
+                      first_linked["body"])
+
+        prior_linked = [dict(user=bot, commit_id=old, state="COMMENTED",
+                             body=f"<!-- approvabot:{receipt} -->\n" + first_linked["body"].replace(HEAD, old))]
+        set_file("data:42")
+        self.bot_comments = []
+        self.bot_reviews = prior_linked
+        self.verdict["findings"] = [unanchored_colon]
+        repeat_unanchored = review.review(ENV)
+        self.assertEqual((repeat_unanchored["comments"], repeat_unanchored["body"], repeat_unanchored["fallback"]),
+                         ([], "", ""))
+
+        # Anchored linked data:42:2 must not suppress an unanchored finding on file "data".
+        set_file("data")
+        self.bot_comments = []
+        self.bot_reviews = prior_linked
+        self.verdict["findings"] = [unanchored_plain]
+        other_file = review.review(ENV)
+        self.assertIn("`data`", other_file["body"])
+
+        # Unanchored finding on "data" must not suppress an unanchored finding on "data:42".
+        set_file("data")
+        self.bot_reviews = []
+        self.verdict["findings"] = [unanchored_plain]
+        plain_first = review.review(ENV)
+
+        set_file("data:42")
+        self.bot_reviews = [dict(user=bot, commit_id=old, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt} -->\n{plain_first['body']}")]
+        self.verdict["findings"] = [unanchored_colon]
+        colon_after_plain = review.review(ENV)
+        self.assertIn("`data:42`", colon_after_plain["body"])
+
+    def test_body_dedup_accumulates_across_multiple_reviews_and_receipt_short_circuit(self):
+        patch_text = "@@ -1,4 +1,4 @@\n keep_a = 0\n keep_b = 0\n keep_c = 0\n-value = 1\n+value = 2"
+        finding_a = dict(FINDING, line=1, evidence="keep_a = 0", title="Issue A",
+                         description="Desc A.", recommendation="Fix A.")
+        finding_b = dict(FINDING, line=2, evidence="keep_b = 0", title="Issue B",
+                         description="Desc B.", recommendation="Fix B.")
+        finding_c = dict(FINDING, line=3, evidence="keep_c = 0", title="Issue C",
+                         description="Desc C.", recommendation="Fix C.")
+
+        def reset_multi():
+            self.pr = [deepcopy(PR) for _ in range(3)]
+            self.diff = deepcopy(DIFF)
+            self.diff["files"][0]["patch"] = patch_text
+
+        bodies = []
+        for item in (finding_a, finding_b, finding_c):
+            reset_multi()
+            self.verdict["findings"] = [item]
+            bodies.append(review.review(ENV)["body"])
+
+        bot = {"login": "github-actions[bot]"}
+        old_1, old_2, old_3 = "c" * 40, "d" * 40, "e" * 40
+        receipt_1 = hashlib.sha256(f"9:{BASE}:{old_1}".encode()).hexdigest()
+        receipt_2 = hashlib.sha256(f"9:{BASE}:{old_2}".encode()).hexdigest()
+        receipt_3 = hashlib.sha256(f"9:{BASE}:{old_3}".encode()).hexdigest()
+
+        reset_multi()
+        self.bot_reviews = [
+            dict(user=bot, commit_id=old_1, state="COMMENTED", body=f"<!-- approvabot:{receipt_1} -->\n{bodies[0]}"),
+            dict(user=bot, body=None),
+            dict(user=bot, commit_id=old_2, state="DISMISSED", body=f"<!-- approvabot:{receipt_2} -->\n{bodies[1]}"),
+            dict(user=bot, commit_id=old_3, state="COMMENTED", body=f"<!-- approvabot:{receipt_3} -->\n{bodies[2]}"),
+        ]
+        self.verdict["findings"] = [finding_a, finding_b, finding_c]
+        combined = review.review(ENV)
+        self.assertEqual(combined["comments"], [])
+        self.assertNotIn("Issue A", combined["body"] + combined["fallback"])
+        self.assertIn("Issue B", combined["body"])
+        self.assertNotIn("Issue C", combined["body"] + combined["fallback"])
+
+        # Fallback review body with special title formatting and special filename deduplicates on repeat push.
+        special_name = "style/[legacy] (theme)#1?%é.md"
+        special_finding = dict(FINDING, file=special_name, title="Check **bold** and `code`.")
+        self.pr = [deepcopy(PR) for _ in range(3)]
+        self.diff = deepcopy(DIFF)
+        self.diff["files"][0].update(filename=special_name)
+        self.bot_reviews = []
+        self.bot_comments = []
+        self.verdict["findings"] = [special_finding]
+        special_first = review.review(ENV)
+        self.assertEqual(len(special_first["comments"]), 1)
+
+        self.pr = [deepcopy(PR) for _ in range(3)]
+        self.bot_reviews = [dict(user=bot, commit_id=old_1, state="COMMENTED",
+                                 body=f"<!-- approvabot:{receipt_1} -->\n"
+                                      + special_first["fallback"].replace(HEAD, old_1))]
+        self.verdict["findings"] = [special_finding]
+        special_repeat = review.review(ENV)
+        self.assertEqual((special_repeat["comments"], special_repeat["body"], special_repeat["fallback"]),
+                         ([], "", ""))
+
+        # Receipt marker for the current head+base pair skips provider invocation.
+        head_receipt = hashlib.sha256(f"9:{BASE}:{HEAD}".encode()).hexdigest()
+        messages_before = self.messages
+        self.bot_reviews = [dict(user=bot, commit_id=HEAD, body=f"<!-- approvabot:{head_receipt} -->\nold")]
+        self.assertIsNone(review.review(ENV))
+        self.assertEqual(self.messages, messages_before)
 
     def test_unreadable_comment_history_keeps_the_review_without_line_comments(self):
         self.verdict["findings"] = [FINDING]
